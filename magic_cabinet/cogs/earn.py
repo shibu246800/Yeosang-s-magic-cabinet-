@@ -2,6 +2,7 @@
 """Magic Cabinet earn command."""
 
 import asyncio
+import traceback
 from datetime import datetime, timezone
 
 import discord
@@ -22,21 +23,44 @@ COOLDOWN_SECONDS = 60 * 60
 FIRST_EARNING = 100
 EARNING_INCREASE = 10
 
+# Prevent simultaneous claims inside this bot process.
+_EARN_LOCKS = {}
+
+
+def get_user_lock(user_id: int):
+    if user_id not in _EARN_LOCKS:
+        _EARN_LOCKS[user_id] = asyncio.Lock()
+
+    return _EARN_LOCKS[user_id]
+
 
 def initialize_earn_database():
+    """Initialize the shared database and verify earn_data."""
+
     initialize_database()
 
     with get_connection() as connection:
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS earn_data (
-                user_id INTEGER PRIMARY KEY,
-                last_earn_at TEXT,
-                daily_earnings INTEGER NOT NULL DEFAULT 100,
-                reset_date TEXT
+        columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(earn_data)"
+            ).fetchall()
+        }
+
+        required = {
+            "last_earn_at",
+            "daily_earnings",
+            "reset_date",
+        }
+
+        missing = required - columns
+
+        if missing:
+            raise RuntimeError(
+                f"Missing earn_data columns: {missing}"
             )
-            """
-        )
+
+    print("[EARN] Database initialized successfully.")
 
 
 def is_registered(user_id: int) -> bool:
@@ -53,20 +77,6 @@ def is_registered(user_id: int) -> bool:
     return row is not None
 
 
-def get_balance(user_id: int) -> int:
-    with get_connection() as connection:
-        row = connection.execute(
-            """
-            SELECT glimmers
-            FROM balances
-            WHERE user_id = ?
-            """,
-            (user_id,),
-        ).fetchone()
-
-    return 0 if row is None else row["glimmers"]
-
-
 def add_glimmers(user_id: int, amount: int) -> int:
     with get_connection() as connection:
         connection.execute(
@@ -80,7 +90,16 @@ def add_glimmers(user_id: int, amount: int) -> int:
             (user_id, amount),
         )
 
-    return get_balance(user_id)
+        row = connection.execute(
+            """
+            SELECT glimmers
+            FROM balances
+            WHERE user_id = ?
+            """,
+            (user_id,),
+        ).fetchone()
+
+    return row["glimmers"]
 
 
 def get_earn_data(user_id: int):
@@ -94,7 +113,37 @@ def get_earn_data(user_id: int):
             (user_id,),
         ).fetchone()
 
-    return row
+        if row is None:
+            connection.execute(
+                """
+                INSERT INTO earn_data (
+                    user_id,
+                    last_earn_at,
+                    daily_earnings,
+                    reset_date
+                )
+                VALUES (?, NULL, ?, ?)
+                """,
+                (
+                    user_id,
+                    FIRST_EARNING,
+                    datetime.now(timezone.utc).date().isoformat(),
+                ),
+            )
+
+            return {
+                "last_earn_at": None,
+                "daily_earnings": FIRST_EARNING,
+                "reset_date": datetime.now(
+                    timezone.utc
+                ).date().isoformat(),
+            }
+
+    return {
+        "last_earn_at": row["last_earn_at"],
+        "daily_earnings": row["daily_earnings"],
+        "reset_date": row["reset_date"],
+    }
 
 
 def reset_daily_earnings_if_needed(user_id: int):
@@ -136,6 +185,8 @@ def reset_daily_earnings_if_needed(user_id: int):
 
 
 def process_earn(user_id: int, now: datetime):
+    """Process an hourly earning claim."""
+
     if not is_registered(user_id):
         return {"status": "not_registered"}
 
@@ -150,19 +201,26 @@ def process_earn(user_id: int, now: datetime):
         last_earn = datetime.fromisoformat(last_earn_at)
 
         if last_earn.tzinfo is None:
-            last_earn = last_earn.replace(tzinfo=timezone.utc)
+            last_earn = last_earn.replace(
+                tzinfo=timezone.utc
+            )
 
         elapsed = (now - last_earn).total_seconds()
 
         if elapsed < COOLDOWN_SECONDS:
-            remaining = int(COOLDOWN_SECONDS - elapsed)
+            remaining = int(
+                COOLDOWN_SECONDS - elapsed
+            )
 
             return {
                 "status": "cooldown",
                 "remaining": remaining,
             }
 
-    new_balance = add_glimmers(user_id, earning_amount)
+    new_balance = add_glimmers(
+        user_id,
+        earning_amount,
+    )
 
     record_weekly_progress(
         user_id,
@@ -180,7 +238,11 @@ def process_earn(user_id: int, now: datetime):
                 daily_earnings = ?
             WHERE user_id = ?
             """,
-            (now.isoformat(), next_amount, user_id),
+            (
+                now.isoformat(),
+                next_amount,
+                user_id,
+            ),
         )
 
     return {
@@ -200,22 +262,27 @@ class Earn(commands.Cog):
         name="earn",
         description="Earn hourly Glimmers.",
     )
-    async def earn(self, interaction: discord.Interaction):
-        await interaction.response.defer(thinking=True)
+    async def earn(
+        self,
+        interaction: discord.Interaction,
+    ):
+        await interaction.response.defer(
+            thinking=True,
+            ephemeral=True,
+        )
 
         user_id = interaction.user.id
         now = datetime.now(timezone.utc)
 
         try:
-            result = await asyncio.to_thread(
-                process_earn,
-                user_id,
-                now,
-            )
+            async with get_user_lock(user_id):
+                result = await asyncio.to_thread(
+                    process_earn,
+                    user_id,
+                    now,
+                )
 
             if result["status"] == "not_registered":
-                await interaction.delete_original_response()
-
                 embed = discord.Embed(
                     description=(
                         "You haven't awakened your Cabinet yet.\n\n"
@@ -224,9 +291,9 @@ class Earn(commands.Cog):
                     color=EMBED_COLOR,
                 )
 
-                await interaction.followup.send(
+                await interaction.edit_original_response(
+                    content=None,
                     embed=embed,
-                    ephemeral=True,
                 )
                 return
 
@@ -235,13 +302,18 @@ class Earn(commands.Cog):
 
                 hours = remaining // 3600
                 minutes = (remaining % 3600) // 60
+                seconds = remaining % 60
 
                 if hours:
-                    cooldown_text = f"{hours}h {minutes}m"
+                    cooldown_text = (
+                        f"{hours}h {minutes}m"
+                    )
+                elif minutes:
+                    cooldown_text = (
+                        f"{minutes}m {seconds}s"
+                    )
                 else:
-                    cooldown_text = f"{minutes}m"
-
-                await interaction.delete_original_response()
+                    cooldown_text = f"{seconds}s"
 
                 embed = discord.Embed(
                     description=(
@@ -252,9 +324,9 @@ class Earn(commands.Cog):
                     color=EMBED_COLOR,
                 )
 
-                await interaction.followup.send(
+                await interaction.edit_original_response(
+                    content=None,
                     embed=embed,
-                    ephemeral=True,
                 )
                 return
 
@@ -273,13 +345,31 @@ class Earn(commands.Cog):
                 color=EMBED_COLOR,
             )
 
-            await interaction.edit_original_response(embed=embed)
-
-        except Exception:
             await interaction.edit_original_response(
-                content="Something went wrong while processing your earnings. Please try again.",
-                embed=None,
+                content=None,
+                embed=embed,
             )
+
+        except Exception as error:
+            print(
+                f"[EARN ERROR] {type(error).__name__}: {error}"
+            )
+            traceback.print_exc()
+
+            try:
+                await interaction.edit_original_response(
+                    content=(
+                        "Something went wrong while processing "
+                        "your earnings. Please try again."
+                    ),
+                    embed=None,
+                )
+            except Exception as response_error:
+                print(
+                    "[EARN RESPONSE ERROR] "
+                    f"{type(response_error).__name__}: "
+                    f"{response_error}"
+                )
 
 
 async def setup(bot: commands.Bot):
