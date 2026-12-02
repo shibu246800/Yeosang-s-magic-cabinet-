@@ -268,7 +268,7 @@ class Earn(commands.Cog):
     ):
         await interaction.response.defer(
             thinking=True,
-            ephemeral=True,
+            ephemeral=False,
         )
 
         user_id = interaction.user.id
