@@ -71,11 +71,13 @@ class DatabaseCursor:
     def _convert(self, row):
         if row is None:
             return None
+
         if isinstance(row, dict):
             return DatabaseRow(
                 [row.get(column[0]) for column in self.description],
                 self.description,
             )
+
         return DatabaseRow(row, self.description)
 
     def fetchone(self):
@@ -274,7 +276,10 @@ def initialize_database():
         """
         CREATE TABLE IF NOT EXISTS earn_data (
             user_id INTEGER PRIMARY KEY,
-            last_claim_at TEXT
+            last_claim_at TEXT,
+            last_earn_at TEXT,
+            daily_earnings INTEGER NOT NULL DEFAULT 100,
+            reset_date TEXT
         )
         """,
         """
@@ -312,9 +317,12 @@ def initialize_database():
     ]
 
     with get_connection() as connection:
+
+        # Create all existing tables.
         for statement in statements:
             connection.execute(statement)
 
+        # Check existing booster columns.
         booster_columns = {
             row["name"]
             for row in connection.execute(
@@ -334,4 +342,49 @@ def initialize_database():
                 ADD COLUMN source TEXT NOT NULL DEFAULT 'daily'
             """)
 
+        # -------------------------------------------------
+        # EARN DATA MIGRATION
+        # -------------------------------------------------
+
+        earn_columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(earn_data)"
+            ).fetchall()
+        }
+
+        earn_migrations = {
+            "last_claim_at": "TEXT",
+            "last_earn_at": "TEXT",
+            "daily_earnings": "INTEGER NOT NULL DEFAULT 100",
+            "reset_date": "TEXT",
+        }
+
+        for column, definition in earn_migrations.items():
+
+            if column not in earn_columns:
+                connection.execute(
+                    f"""
+                    ALTER TABLE earn_data
+                    ADD COLUMN {column} {definition}
+                    """
+                )
+
+                print(
+                    f"[TURSO] Added earn_data column: {column}"
+                )
+
+        # Preserve existing cooldown timestamps.
+        connection.execute(
+            """
+            UPDATE earn_data
+            SET last_earn_at = last_claim_at
+            WHERE last_earn_at IS NULL
+              AND last_claim_at IS NOT NULL
+            """
+        )
+
     print("[TURSO] Database tables initialized.")
+    print("[TURSO] Earn database migration checked.")
+
+
