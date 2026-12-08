@@ -143,9 +143,14 @@ def get_connection():
 
 
 def initialize_database():
-    """Create all known Magic Cabinet tables without deleting data."""
+    """Create all Magic Cabinet tables without deleting existing data."""
 
     statements = [
+
+        # -------------------------------------------------
+        # EXISTING TABLES
+        # -------------------------------------------------
+
         """
         CREATE TABLE IF NOT EXISTS drop_channels (
             guild_id INTEGER PRIMARY KEY,
@@ -156,6 +161,7 @@ def initialize_database():
             channel5_id INTEGER
         )
         """,
+
         """
         CREATE TABLE IF NOT EXISTS players (
             user_id INTEGER PRIMARY KEY,
@@ -163,6 +169,7 @@ def initialize_database():
             vault TEXT
         )
         """,
+
         """
         CREATE TABLE IF NOT EXISTS player_vaults (
             user_id INTEGER NOT NULL,
@@ -170,12 +177,14 @@ def initialize_database():
             PRIMARY KEY (user_id, vault)
         )
         """,
+
         """
         CREATE TABLE IF NOT EXISTS balances (
             user_id INTEGER PRIMARY KEY,
             glimmers INTEGER NOT NULL DEFAULT 0
         )
         """,
+
         """
         CREATE TABLE IF NOT EXISTS bag (
             user_id INTEGER NOT NULL,
@@ -184,12 +193,14 @@ def initialize_database():
             PRIMARY KEY (user_id, card_id)
         )
         """,
+
         """
         CREATE TABLE IF NOT EXISTS daily_data (
             user_id INTEGER PRIMARY KEY,
             last_claim_at TEXT
         )
         """,
+
         """
         CREATE TABLE IF NOT EXISTS booster_tickets (
             ticket_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -202,6 +213,7 @@ def initialize_database():
             source TEXT NOT NULL DEFAULT 'daily'
         )
         """,
+
         """
         CREATE TABLE IF NOT EXISTS player_badges (
             user_id INTEGER NOT NULL,
@@ -211,6 +223,7 @@ def initialize_database():
             PRIMARY KEY (user_id, badge_id)
         )
         """,
+
         """
         CREATE TABLE IF NOT EXISTS player_achievements (
             user_id INTEGER NOT NULL,
@@ -220,6 +233,7 @@ def initialize_database():
             PRIMARY KEY (user_id, achievement_id)
         )
         """,
+
         """
         CREATE TABLE IF NOT EXISTS player_card_inventory (
             user_id INTEGER NOT NULL,
@@ -228,6 +242,7 @@ def initialize_database():
             PRIMARY KEY (user_id, card_id)
         )
         """,
+
         """
         CREATE TABLE IF NOT EXISTS weekly_challenges (
             user_id INTEGER PRIMARY KEY,
@@ -237,6 +252,7 @@ def initialize_database():
             reward_claimed INTEGER NOT NULL DEFAULT 0
         )
         """,
+
         """
         CREATE TABLE IF NOT EXISTS weekly_progress (
             user_id INTEGER NOT NULL,
@@ -246,6 +262,7 @@ def initialize_database():
             PRIMARY KEY (user_id, task_id)
         )
         """,
+
         """
         CREATE TABLE IF NOT EXISTS weekly_notifications (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -255,6 +272,7 @@ def initialize_database():
             sent INTEGER NOT NULL DEFAULT 0
         )
         """,
+
         """
         CREATE TABLE IF NOT EXISTS weekly_delivery (
             user_id INTEGER PRIMARY KEY,
@@ -262,6 +280,7 @@ def initialize_database():
             channel_id INTEGER NOT NULL
         )
         """,
+
         """
         CREATE TABLE IF NOT EXISTS weekly_pending_rewards (
             reward_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -273,6 +292,7 @@ def initialize_database():
             created_at TEXT NOT NULL
         )
         """,
+
         """
         CREATE TABLE IF NOT EXISTS earn_data (
             user_id INTEGER PRIMARY KEY,
@@ -282,12 +302,14 @@ def initialize_database():
             reset_date TEXT
         )
         """,
+
         """
         CREATE TABLE IF NOT EXISTS blind_boxes (
             user_id INTEGER PRIMARY KEY,
             quantity INTEGER NOT NULL DEFAULT 0
         )
         """,
+
         """
         CREATE TABLE IF NOT EXISTS collection_rewards (
             user_id INTEGER NOT NULL,
@@ -297,6 +319,7 @@ def initialize_database():
             PRIMARY KEY (user_id, collection_id)
         )
         """,
+
         """
         CREATE TABLE IF NOT EXISTS player_legendary (
             user_id INTEGER NOT NULL,
@@ -306,6 +329,7 @@ def initialize_database():
             PRIMARY KEY (user_id, collection_id)
         )
         """,
+
         """
         CREATE TABLE IF NOT EXISTS booster_activation_log (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -314,15 +338,67 @@ def initialize_database():
             activated_at TEXT
         )
         """,
+
+        # -------------------------------------------------
+        # NEW COLLECTION TABLE
+        # -------------------------------------------------
+
+        """
+        CREATE TABLE IF NOT EXISTS collections (
+            collection_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            vault TEXT NOT NULL
+                CHECK (vault IN ('BB', 'GG', 'BG', 'EVENT')),
+            series TEXT NOT NULL,
+            cover_url TEXT NOT NULL,
+            event_details TEXT,
+            created_at TEXT NOT NULL
+        )
+        """,
+
+        # -------------------------------------------------
+        # NEW REGULAR CARD TABLE
+        # -------------------------------------------------
+
+        """
+        CREATE TABLE IF NOT EXISTS cards (
+            card_id INTEGER PRIMARY KEY,
+            collection_id TEXT NOT NULL,
+            rarity TEXT NOT NULL
+                CHECK (rarity IN ('★', '★★', '★★★', '★★★★')),
+            vault TEXT NOT NULL
+                CHECK (vault IN ('BB', 'GG', 'BG', 'EVENT')),
+            image_url TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """,
+
     ]
 
     with get_connection() as connection:
 
-        # Create all existing tables.
+        # Create all tables.
         for statement in statements:
             connection.execute(statement)
 
-        # Check existing booster columns.
+        # -------------------------------------------------
+        # CARD INDEX
+        # -------------------------------------------------
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_cards_collection
+            ON cards(collection_id)
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_cards_vault_rarity
+            ON cards(vault, rarity)
+        """)
+
+        # -------------------------------------------------
+        # EXISTING BOOSTER MIGRATION
+        # -------------------------------------------------
+
         booster_columns = {
             row["name"]
             for row in connection.execute(
@@ -385,6 +461,6 @@ def initialize_database():
         )
 
     print("[TURSO] Database tables initialized.")
+    print("[TURSO] Collection storage initialized.")
+    print("[TURSO] Card storage initialized.")
     print("[TURSO] Earn database migration checked.")
-
-
