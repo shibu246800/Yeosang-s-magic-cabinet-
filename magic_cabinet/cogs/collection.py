@@ -24,6 +24,24 @@ from magic_cabinet.database import get_connection
 
 EMBED_COLOR = 0x4E0017
 
+# Only this Discord account can manage collections.
+OWNER_ID = 986907099617452032
+
+
+async def is_bot_owner(interaction: discord.Interaction) -> bool:
+    """Allow only the configured bot owner."""
+
+    if interaction.user.id != OWNER_ID:
+        if not interaction.response.is_done():
+            await interaction.response.send_message(
+                "🔒 This command is restricted to the bot owner.",
+                ephemeral=True,
+            )
+        return False
+
+    return True
+
+
 HEADER_URL = (
     "https://raw.githubusercontent.com/shibu246800/"
     "Yeosang-s-magic-cabinet-/refs/heads/main/"
@@ -605,7 +623,7 @@ class Collection(commands.GroupCog, group_name="collection"):
             app_commands.Choice(name="EVENT - Special Events", value="EVENT"),
         ]
     )
-    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.check(is_bot_owner)
     async def create(
         self,
         interaction: discord.Interaction,
@@ -738,7 +756,7 @@ class Collection(commands.GroupCog, group_name="collection"):
             )
 
     # ========================================================
-    # BROWSE COLLECTIONS
+    # BROWSE COLLECTIONS — PUBLIC
     # ========================================================
 
     @app_commands.command(
@@ -746,6 +764,7 @@ class Collection(commands.GroupCog, group_name="collection"):
         description="Browse the Magic Cabinet collections.",
     )
     async def browse(self, interaction: discord.Interaction):
+        # PUBLIC COMMAND: no owner or administrator restriction.
         await interaction.response.defer()
 
         try:
