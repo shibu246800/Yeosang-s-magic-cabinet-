@@ -1,5 +1,5 @@
 
-"""Magic Cabinet collection commands."""
+"""Yeosang's Magic Cabinet — Collection Management."""
 
 import asyncio
 import io
@@ -19,28 +19,18 @@ from magic_cabinet.database import get_connection
 
 
 # ============================================================
-# CONFIG
+# CONFIGURATION
 # ============================================================
 
 EMBED_COLOR = 0x4E0017
-
-# Only this Discord account can manage collections.
 OWNER_ID = 986907099617452032
 
+PAGE_SIZE = 9
+CARD_WIDTH = 832
+CARD_HEIGHT = 1247
+GALLERY_BG = "white"
 
-async def is_bot_owner(interaction: discord.Interaction) -> bool:
-    """Allow only the configured bot owner."""
-
-    if interaction.user.id != OWNER_ID:
-        if not interaction.response.is_done():
-            await interaction.response.send_message(
-                "🔒 This command is restricted to the bot owner.",
-                ephemeral=True,
-            )
-        return False
-
-    return True
-
+VAULTS = ("BB", "GG", "BG", "EVENT")
 
 HEADER_URL = (
     "https://raw.githubusercontent.com/shibu246800/"
@@ -62,18 +52,6 @@ DATA_FILE = (
     / "collections.json"
 )
 
-PAGE_SIZE = 9
-CARD_WIDTH = 832
-CARD_HEIGHT = 1247
-GALLERY_BG = "white"
-
-VAULTS = ("BB", "GG", "BG", "EVENT")
-
-
-# ============================================================
-# IMAGE CACHE
-# ============================================================
-
 _IMAGE_CACHE = {}
 _COLLECTION_BOARD_CACHE = {}
 
@@ -81,6 +59,24 @@ _IMAGE_EXECUTOR = ThreadPoolExecutor(
     max_workers=8,
     thread_name_prefix="cabinet-image",
 )
+
+
+# ============================================================
+# OWNER CHECK
+# ============================================================
+
+async def is_bot_owner(interaction: discord.Interaction) -> bool:
+    """Only the configured Discord account can manage collections."""
+
+    if interaction.user.id != OWNER_ID:
+        if not interaction.response.is_done():
+            await interaction.response.send_message(
+                "🔒 This command is restricted to the bot owner.",
+                ephemeral=True,
+            )
+        return False
+
+    return True
 
 
 # ============================================================
@@ -98,6 +94,53 @@ LEGACY_CARDS = (
     + EPIC_CARDS
     + LIMITED_CARDS
 )
+
+
+# ============================================================
+# DATABASE HELPERS
+# ============================================================
+
+def get_database_collection(collection_id):
+    with get_connection() as connection:
+        return connection.execute(
+            """
+            SELECT collection_id, name, vault, series,
+                   cover_url, event_details
+            FROM collections
+            WHERE collection_id = ?
+            """,
+            (collection_id,),
+        ).fetchone()
+
+
+def get_database_card_count(collection_id):
+    with get_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT COUNT(*) AS total
+            FROM cards
+            WHERE collection_id = ?
+            """,
+            (collection_id,),
+        ).fetchone()
+
+    return int(row["total"] or 0)
+
+
+def get_legacy_card_count(collection_id):
+    return sum(
+        1
+        for card in LEGACY_CARDS
+        if str(card.get("collection_id", "")).upper()
+        == str(collection_id).upper()
+    )
+
+
+def collection_exists(collection_id):
+    return (
+        get_database_collection(collection_id) is not None
+        or get_collection(collection_id) is not None
+    )
 
 
 # ============================================================
@@ -125,13 +168,8 @@ def load_database_collections():
     with get_connection() as connection:
         rows = connection.execute(
             """
-            SELECT
-                collection_id,
-                name,
-                vault,
-                series,
-                cover_url,
-                event_details
+            SELECT collection_id, name, vault, series,
+                   cover_url, event_details
             FROM collections
             ORDER BY collection_id
             """
@@ -152,8 +190,6 @@ def load_database_collections():
 
 
 def load_collections():
-    """Combine manually registered and existing JSON collections."""
-
     legacy = load_legacy_collections()
 
     try:
@@ -168,7 +204,7 @@ def load_collections():
         if item.get("id")
     }
 
-    # Database records take priority over legacy JSON.
+    # Database records take priority over JSON records.
     for item in database_collections:
         combined[str(item["id"]).upper()] = item
 
@@ -209,7 +245,6 @@ def get_collection_cards(collection_id):
         if str(card.get("collection_id")) == collection_id
     ]
 
-    # Cards registered through the new upload system.
     try:
         with get_connection() as connection:
             rows = connection.execute(
@@ -316,6 +351,10 @@ def filtered_collections(vault=None, status=None, owned_ids=None):
     return result
 
 
+def clear_image_caches():
+    _COLLECTION_BOARD_CACHE.clear()
+
+
 # ============================================================
 # IMAGE LOADING
 # ============================================================
@@ -330,9 +369,7 @@ def _download_image(url):
     try:
         request = urllib.request.Request(
             url,
-            headers={
-                "User-Agent": "Yeosang-Magic-Cabinet/1.0",
-            },
+            headers={"User-Agent": "Yeosang-Magic-Cabinet/1.0"},
         )
 
         with urllib.request.urlopen(request, timeout=8) as response:
@@ -345,7 +382,8 @@ def _download_image(url):
         _IMAGE_CACHE[url] = image.copy()
         return image
 
-    except Exception:
+    except Exception as error:
+        print(f"[COLLECTION IMAGE] Could not load {url}: {error}")
         return None
 
 
@@ -594,18 +632,167 @@ async def build_collection_board(collection, owned_ids):
 
 
 # ============================================================
-# CREATE COLLECTION
+# DELETE CONFIRMATION VIEW
+# ============================================================
+
+class DeleteConfirmationView(discord.ui.View):
+
+    def __init__(self, owner_id, collection_id):
+        super().__init__(timeout=60)
+        self.owner_id = owner_id
+        self.collection_id = collection_id
+        self.finished = False
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "This confirmation belongs to the bot owner.",
+                ephemeral=True,
+            )
+            return False
+
+        return True
+
+    @discord.ui.button(
+        label="Confirm Delete",
+        emoji="🗑️",
+        style=discord.ButtonStyle.danger,
+    )
+    async def confirm(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ):
+        await interaction.response.defer(ephemeral=True)
+
+        # Recheck immediately before deletion.
+        try:
+            with get_connection() as connection:
+                row = connection.execute(
+                    """
+                    SELECT collection_id
+                    FROM collections
+                    WHERE collection_id = ?
+                    """,
+                    (self.collection_id,),
+                ).fetchone()
+
+                if not row:
+                    self.finished = True
+                    self.stop()
+
+                    await interaction.edit_original_response(
+                        content="This collection no longer exists.",
+                        view=None,
+                    )
+                    return
+
+                card_count = connection.execute(
+                    """
+                    SELECT COUNT(*) AS total
+                    FROM cards
+                    WHERE collection_id = ?
+                    """,
+                    (self.collection_id,),
+                ).fetchone()["total"]
+
+                if card_count:
+                    self.finished = True
+                    self.stop()
+
+                    await interaction.edit_original_response(
+                        content=(
+                            "❌ Deletion cancelled. This collection now "
+                            "contains cards. Remove them safely first."
+                        ),
+                        view=None,
+                    )
+                    return
+
+                legacy_count = get_legacy_card_count(self.collection_id)
+
+                if legacy_count:
+                    self.finished = True
+                    self.stop()
+
+                    await interaction.edit_original_response(
+                        content=(
+                            "❌ Deletion cancelled. This collection has "
+                            "legacy cards registered in the bot."
+                        ),
+                        view=None,
+                    )
+                    return
+
+                connection.execute(
+                    """
+                    DELETE FROM collections
+                    WHERE collection_id = ?
+                    """,
+                    (self.collection_id,),
+                )
+
+            clear_image_caches()
+
+            self.finished = True
+            self.stop()
+
+            await interaction.edit_original_response(
+                content=(
+                    f"🗑️ Collection `{self.collection_id}` "
+                    "has been deleted.\n"
+                    "No Supabase images or player inventory were removed."
+                ),
+                view=None,
+            )
+
+        except Exception as error:
+            print(f"[COLLECTION DELETE ERROR] {error!r}")
+
+            await interaction.edit_original_response(
+                content="The collection could not be deleted. Check the bot logs.",
+                view=None,
+            )
+
+    @discord.ui.button(
+        label="Cancel",
+        emoji="✖️",
+        style=discord.ButtonStyle.secondary,
+    )
+    async def cancel(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ):
+        self.finished = True
+        self.stop()
+
+        await interaction.response.edit_message(
+            content="Deletion cancelled. Your collection is safe.",
+            view=None,
+        )
+
+    async def on_timeout(self):
+        if not self.finished:
+            self.stop()
+
+
+# ============================================================
+# COLLECTION COMMAND GROUP
 # ============================================================
 
 class Collection(commands.GroupCog, group_name="collection"):
 
     def __init__(self, bot):
         self.bot = bot
-        self.active_views = []
+
+    # --------------------------------------------------------
+    # CREATE
+    # --------------------------------------------------------
 
     @app_commands.command(
         name="create",
-        description="Register a new Magic Cabinet collection.",
+        description="Create a new Magic Cabinet collection.",
     )
     @app_commands.describe(
         collection_id="Your manually assigned collection ID.",
@@ -613,7 +800,7 @@ class Collection(commands.GroupCog, group_name="collection"):
         vault="Choose BB, GG, BG or EVENT.",
         series="Series name.",
         cover="Upload the collection cover image.",
-        event_details="Optional event name, e.g. Christmas or Halloween.",
+        event_details="Optional event name or details.",
     )
     @app_commands.choices(
         vault=[
@@ -675,7 +862,7 @@ class Collection(commands.GroupCog, group_name="collection"):
 
         if cover.size > 10 * 1024 * 1024:
             await interaction.response.send_message(
-                "The cover image must be smaller than 10 MB.",
+                "The cover image must be 10 MB or smaller.",
                 ephemeral=True,
             )
             return
@@ -693,7 +880,7 @@ class Collection(commands.GroupCog, group_name="collection"):
                     (collection_id,),
                 ).fetchone()
 
-                if existing:
+                if existing or get_collection(collection_id):
                     await interaction.followup.send(
                         f"Collection `{collection_id}` already exists.",
                         ephemeral=True,
@@ -703,13 +890,8 @@ class Collection(commands.GroupCog, group_name="collection"):
                 connection.execute(
                     """
                     INSERT INTO collections (
-                        collection_id,
-                        name,
-                        vault,
-                        series,
-                        cover_url,
-                        event_details,
-                        created_at
+                        collection_id, name, vault, series,
+                        cover_url, event_details, created_at
                     )
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
@@ -724,7 +906,7 @@ class Collection(commands.GroupCog, group_name="collection"):
                     ),
                 )
 
-            _COLLECTION_BOARD_CACHE.clear()
+            clear_image_caches()
 
             embed = discord.Embed(
                 title="✦ Collection Registered",
@@ -733,7 +915,6 @@ class Collection(commands.GroupCog, group_name="collection"):
                     f"`{collection_id}`\n\n"
                     f"**Vault:** {vault.value}\n"
                     f"**Series:** {series}\n"
-                    f"**Cover:** Saved\n"
                     f"**Event:** {event_details or 'None'}\n\n"
                     "You can now upload its regular cards using `/upload`."
                 ),
@@ -751,25 +932,305 @@ class Collection(commands.GroupCog, group_name="collection"):
             print(f"[COLLECTION CREATE ERROR] {error!r}")
 
             await interaction.followup.send(
-                "The collection could not be saved. Please check the bot logs.",
+                "The collection could not be saved. Check the bot logs.",
                 ephemeral=True,
             )
 
-    # ========================================================
-    # BROWSE COLLECTIONS — PUBLIC
-    # ========================================================
+    # --------------------------------------------------------
+    # EDIT
+    # --------------------------------------------------------
+
+    @app_commands.command(
+        name="edit",
+        description="Edit an existing collection.",
+    )
+    @app_commands.describe(
+        collection_id="ID of the collection to edit.",
+        name="New collection name. Leave blank to keep unchanged.",
+        series="New series name. Leave blank to keep unchanged.",
+        vault="New vault. Changing vault is blocked if cards exist.",
+        cover="New collection cover image.",
+        event_details="New event details.",
+        clear_event_details="Choose True to clear existing event details.",
+    )
+    @app_commands.choices(
+        vault=[
+            app_commands.Choice(name="BB - Velvet Moon", value="BB"),
+            app_commands.Choice(name="GG - Roseglass", value="GG"),
+            app_commands.Choice(name="BG - Golden Thread", value="BG"),
+            app_commands.Choice(name="EVENT - Special Events", value="EVENT"),
+        ]
+    )
+    @app_commands.check(is_bot_owner)
+    async def edit(
+        self,
+        interaction: discord.Interaction,
+        collection_id: str,
+        name: str | None = None,
+        series: str | None = None,
+        vault: app_commands.Choice[str] | None = None,
+        cover: discord.Attachment | None = None,
+        event_details: str | None = None,
+        clear_event_details: bool = False,
+    ):
+        collection_id = collection_id.strip().upper()
+
+        if clear_event_details and event_details is not None:
+            await interaction.response.send_message(
+                "Choose either new event details or clear event details, not both.",
+                ephemeral=True,
+            )
+            return
+
+        if name is not None:
+            name = name.strip()
+            if not name or len(name) > 100:
+                await interaction.response.send_message(
+                    "The collection name must contain 1–100 characters.",
+                    ephemeral=True,
+                )
+                return
+
+        if series is not None:
+            series = series.strip()
+            if not series or len(series) > 100:
+                await interaction.response.send_message(
+                    "The series name must contain 1–100 characters.",
+                    ephemeral=True,
+                )
+                return
+
+        if event_details is not None and len(event_details) > 100:
+            await interaction.response.send_message(
+                "Event details must be 100 characters or fewer.",
+                ephemeral=True,
+            )
+            return
+
+        if cover is not None:
+            if not cover.content_type or not cover.content_type.startswith("image/"):
+                await interaction.response.send_message(
+                    "Please upload a valid image.",
+                    ephemeral=True,
+                )
+                return
+
+            if cover.size > 10 * 1024 * 1024:
+                await interaction.response.send_message(
+                    "The cover image must be 10 MB or smaller.",
+                    ephemeral=True,
+                )
+                return
+
+        if all(
+            value is None
+            for value in (name, series, vault, cover, event_details)
+        ) and not clear_event_details:
+            await interaction.response.send_message(
+                "You haven't provided anything to change.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        try:
+            with get_connection() as connection:
+                current = connection.execute(
+                    """
+                    SELECT collection_id, name, vault, series,
+                           cover_url, event_details
+                    FROM collections
+                    WHERE collection_id = ?
+                    """,
+                    (collection_id,),
+                ).fetchone()
+
+                if not current:
+                    await interaction.followup.send(
+                        "That collection isn't registered in the database.",
+                        ephemeral=True,
+                    )
+                    return
+
+                new_name = name if name is not None else current["name"]
+                new_series = series if series is not None else current["series"]
+                new_vault = vault.value if vault is not None else current["vault"]
+                new_cover = cover.url if cover is not None else current["cover_url"]
+
+                if clear_event_details:
+                    new_event_details = None
+                elif event_details is not None:
+                    new_event_details = event_details.strip()
+                else:
+                    new_event_details = current["event_details"]
+
+                if vault is not None and new_vault != current["vault"]:
+                    card_count = connection.execute(
+                        """
+                        SELECT COUNT(*) AS total
+                        FROM cards
+                        WHERE collection_id = ?
+                        """,
+                        (collection_id,),
+                    ).fetchone()["total"]
+
+                    legacy_count = get_legacy_card_count(collection_id)
+
+                    if card_count or legacy_count:
+                        await interaction.followup.send(
+                            "❌ You cannot change this collection's vault "
+                            "because it already has cards.",
+                            ephemeral=True,
+                        )
+                        return
+
+                connection.execute(
+                    """
+                    UPDATE collections
+                    SET name = ?,
+                        vault = ?,
+                        series = ?,
+                        cover_url = ?,
+                        event_details = ?
+                    WHERE collection_id = ?
+                    """,
+                    (
+                        new_name,
+                        new_vault,
+                        new_series,
+                        new_cover,
+                        new_event_details,
+                        collection_id,
+                    ),
+                )
+
+            clear_image_caches()
+
+            embed = discord.Embed(
+                title="✏️ Collection Updated",
+                description=(
+                    f"**{new_name}**\n"
+                    f"`{collection_id}`\n\n"
+                    f"**Vault:** {new_vault}\n"
+                    f"**Series:** {new_series}\n"
+                    f"**Event:** {new_event_details or 'None'}\n\n"
+                    "Your changes have been saved."
+                ),
+                color=EMBED_COLOR,
+            )
+
+            embed.set_thumbnail(url=new_cover)
+
+            await interaction.followup.send(
+                embed=embed,
+                ephemeral=True,
+            )
+
+        except Exception as error:
+            print(f"[COLLECTION EDIT ERROR] {error!r}")
+
+            await interaction.followup.send(
+                "The collection could not be updated. Check the bot logs.",
+                ephemeral=True,
+            )
+
+    # --------------------------------------------------------
+    # DELETE
+    # --------------------------------------------------------
+
+    @app_commands.command(
+        name="delete",
+        description="Delete an empty collection.",
+    )
+    @app_commands.describe(
+        collection_id="ID of the collection to delete.",
+    )
+    @app_commands.check(is_bot_owner)
+    async def delete(
+        self,
+        interaction: discord.Interaction,
+        collection_id: str,
+    ):
+        collection_id = collection_id.strip().upper()
+
+        await interaction.response.defer(ephemeral=True)
+
+        try:
+            current = await asyncio.to_thread(
+                get_database_collection,
+                collection_id,
+            )
+
+            if not current:
+                await interaction.followup.send(
+                    "That collection isn't registered in the database. "
+                    "Legacy JSON collections cannot be deleted using this command.",
+                    ephemeral=True,
+                )
+                return
+
+            card_count = await asyncio.to_thread(
+                get_database_card_count,
+                collection_id,
+            )
+
+            legacy_count = get_legacy_card_count(collection_id)
+
+            if card_count or legacy_count:
+                await interaction.followup.send(
+                    "❌ This collection contains cards and cannot be deleted.\n\n"
+                    "Remove or safely migrate its cards first. "
+                    "No card artwork or player inventory has been touched.",
+                    ephemeral=True,
+                )
+                return
+
+            embed = discord.Embed(
+                title="⚠️ Confirm Collection Deletion",
+                description=(
+                    f"Are you sure you want to delete "
+                    f"**{current['name']}** (`{collection_id}`)?\n\n"
+                    "This action removes the collection record only. "
+                    "It does not delete Supabase images or player inventory.\n\n"
+                    "**You cannot undo this action.**"
+                ),
+                color=EMBED_COLOR,
+            )
+
+            view = DeleteConfirmationView(
+                interaction.user.id,
+                collection_id,
+            )
+
+            await interaction.followup.send(
+                embed=embed,
+                view=view,
+                ephemeral=True,
+            )
+
+        except Exception as error:
+            print(f"[COLLECTION DELETE CHECK ERROR] {error!r}")
+
+            await interaction.followup.send(
+                "The collection could not be checked. See the bot logs.",
+                ephemeral=True,
+            )
+
+    # --------------------------------------------------------
+    # BROWSE — PUBLIC
+    # --------------------------------------------------------
 
     @app_commands.command(
         name="browse",
-        description="Browse the Magic Cabinet collections.",
+        description="Browse all Magic Cabinet collections.",
     )
     async def browse(self, interaction: discord.Interaction):
-        # PUBLIC COMMAND: no owner or administrator restriction.
+        # No owner or administrator restriction here.
         await interaction.response.defer()
 
         try:
             view = CollectionView(self.bot, interaction.user.id)
-            self.active_views.append(view)
 
             page_collections = view.get_page_collections()
             image_bytes = await build_gallery(page_collections)
@@ -782,8 +1243,8 @@ class Collection(commands.GroupCog, group_name="collection"):
             total = len(view.get_filtered())
 
             if total:
-                start = view.page * PAGE_SIZE + 1
-                end = min((view.page + 1) * PAGE_SIZE, total)
+                start = 1
+                end = min(PAGE_SIZE, total)
                 range_text = f"Collections **{start}–{end}**"
             else:
                 range_text = "No collections found."
@@ -824,13 +1285,13 @@ class Collection(commands.GroupCog, group_name="collection"):
 
 
 # ============================================================
-# MAIN VIEW
+# COLLECTION BROWSER VIEW
 # ============================================================
 
 class CollectionView(discord.ui.View):
 
     def __init__(self, bot, user_id, page=0, vault=None, status=None):
-        super().__init__(timeout=None)
+        super().__init__(timeout=1800)
 
         self.bot = bot
         self.user_id = user_id
@@ -843,12 +1304,15 @@ class CollectionView(discord.ui.View):
         self.refresh_components()
 
     async def interaction_check(self, interaction):
+        # Each user can run their own public browse command.
+        # This particular menu belongs to its original invoker.
         if interaction.user.id != self.user_id:
             await interaction.response.send_message(
-                "This collection menu belongs to another player.",
+                "Please use `/collection browse` to open your own collection menu.",
                 ephemeral=True,
             )
             return False
+
         return True
 
     def get_filtered(self):
@@ -959,7 +1423,7 @@ class CollectionView(discord.ui.View):
         embed.set_image(url="attachment://collection_gallery.png")
         embed.set_footer(text="Select a collection to open it.")
 
-        await interaction.edit_original_response(
+        await interaction.response.edit_message(
             embeds=[embed],
             attachments=[file],
             view=self,
@@ -1039,7 +1503,7 @@ class CollectionSelect(discord.ui.Select):
         embed.set_image(url="attachment://collection.png")
 
         await interaction.followup.send(
-            embeds=[embed],
+            embed=embed,
             files=[file],
             ephemeral=True,
         )
@@ -1062,14 +1526,13 @@ class VaultButton(discord.ui.Button):
         )
 
     async def callback(self, interaction):
-        await interaction.response.defer()
-
         if self.parent_view.vault == self.vault_code:
             self.parent_view.vault = None
         else:
             self.parent_view.vault = self.vault_code
 
         self.parent_view.page = 0
+
         await self.parent_view.refresh_message(interaction)
 
 
@@ -1112,10 +1575,12 @@ class StatusSelect(discord.ui.Select):
         )
 
     async def callback(self, interaction):
-        await interaction.response.defer()
-
         value = self.values[0]
-        self.parent_view.status = None if value == "ALL" else value
+
+        self.parent_view.status = (
+            None if value == "ALL" else value
+        )
+
         self.parent_view.page = 0
 
         await self.parent_view.refresh_message(interaction)
@@ -1137,8 +1602,6 @@ class PreviousButton(discord.ui.Button):
         )
 
     async def callback(self, interaction):
-        await interaction.response.defer()
-
         if self.parent_view.page > 0:
             self.parent_view.page -= 1
 
@@ -1157,8 +1620,6 @@ class NextButton(discord.ui.Button):
         )
 
     async def callback(self, interaction):
-        await interaction.response.defer()
-
         if self.parent_view.page < self.parent_view.page_count() - 1:
             self.parent_view.page += 1
 
@@ -1169,7 +1630,10 @@ class NextButton(discord.ui.Button):
 # SEARCH
 # ============================================================
 
-class CollectionSearchModal(discord.ui.Modal, title="Search Collection"):
+class CollectionSearchModal(
+    discord.ui.Modal,
+    title="Search Collection",
+):
 
     collection_id = discord.ui.TextInput(
         label="Collection ID",
@@ -1238,7 +1702,7 @@ class CollectionSearchModal(discord.ui.Modal, title="Search Collection"):
         embed.set_image(url="attachment://collection.png")
 
         await interaction.followup.send(
-            embeds=[embed],
+            embed=embed,
             files=[file],
             ephemeral=True,
         )
@@ -1263,7 +1727,7 @@ class SearchButton(discord.ui.Button):
 
 
 # ============================================================
-# ERROR HANDLING
+# COG SETUP
 # ============================================================
 
 async def setup(bot):
