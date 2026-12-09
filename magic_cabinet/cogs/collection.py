@@ -101,25 +101,29 @@ LEGACY_CARDS = (
 # ============================================================
 
 def get_database_collection(collection_id):
+    collection_id = str(collection_id).strip().upper()
+
     with get_connection() as connection:
         return connection.execute(
             """
             SELECT collection_id, name, vault, series,
                    cover_url, event_details
             FROM collections
-            WHERE collection_id = ?
+            WHERE UPPER(collection_id) = ?
             """,
             (collection_id,),
         ).fetchone()
 
 
 def get_database_card_count(collection_id):
+    collection_id = str(collection_id).strip().upper()
+
     with get_connection() as connection:
         row = connection.execute(
             """
             SELECT COUNT(*) AS total
             FROM cards
-            WHERE collection_id = ?
+            WHERE UPPER(collection_id) = ?
             """,
             (collection_id,),
         ).fetchone()
@@ -665,16 +669,17 @@ class DeleteConfirmationView(discord.ui.View):
     ):
         await interaction.response.defer(ephemeral=True)
 
-        # Recheck immediately before deletion.
         try:
+            collection_id = str(self.collection_id).strip().upper()
+
             with get_connection() as connection:
                 row = connection.execute(
                     """
                     SELECT collection_id
                     FROM collections
-                    WHERE collection_id = ?
+                    WHERE UPPER(collection_id) = ?
                     """,
-                    (self.collection_id,),
+                    (collection_id,),
                 ).fetchone()
 
                 if not row:
@@ -682,7 +687,10 @@ class DeleteConfirmationView(discord.ui.View):
                     self.stop()
 
                     await interaction.edit_original_response(
-                        content="This collection no longer exists.",
+                        content=(
+                            "This collection could not be found in the "
+                            "database. Nothing was deleted."
+                        ),
                         view=None,
                     )
                     return
@@ -691,9 +699,9 @@ class DeleteConfirmationView(discord.ui.View):
                     """
                     SELECT COUNT(*) AS total
                     FROM cards
-                    WHERE collection_id = ?
+                    WHERE UPPER(collection_id) = ?
                     """,
-                    (self.collection_id,),
+                    (collection_id,),
                 ).fetchone()["total"]
 
                 if card_count:
@@ -703,13 +711,14 @@ class DeleteConfirmationView(discord.ui.View):
                     await interaction.edit_original_response(
                         content=(
                             "❌ Deletion cancelled. This collection now "
-                            "contains cards. Remove them safely first."
+                            "contains cards. Remove or safely migrate "
+                            "them first."
                         ),
                         view=None,
                     )
                     return
 
-                legacy_count = get_legacy_card_count(self.collection_id)
+                legacy_count = get_legacy_card_count(collection_id)
 
                 if legacy_count:
                     self.finished = True
@@ -727,9 +736,9 @@ class DeleteConfirmationView(discord.ui.View):
                 connection.execute(
                     """
                     DELETE FROM collections
-                    WHERE collection_id = ?
+                    WHERE UPPER(collection_id) = ?
                     """,
-                    (self.collection_id,),
+                    (collection_id,),
                 )
 
             clear_image_caches()
@@ -739,7 +748,7 @@ class DeleteConfirmationView(discord.ui.View):
 
             await interaction.edit_original_response(
                 content=(
-                    f"🗑️ Collection `{self.collection_id}` "
+                    f"🗑️ Collection `{collection_id}` "
                     "has been deleted.\n"
                     "No Supabase images or player inventory were removed."
                 ),
@@ -750,7 +759,10 @@ class DeleteConfirmationView(discord.ui.View):
             print(f"[COLLECTION DELETE ERROR] {error!r}")
 
             await interaction.edit_original_response(
-                content="The collection could not be deleted. Check the bot logs.",
+                content=(
+                    "The collection could not be deleted. "
+                    "Check the bot logs."
+                ),
                 view=None,
             )
 
@@ -875,12 +887,12 @@ class Collection(commands.GroupCog, group_name="collection"):
                     """
                     SELECT collection_id
                     FROM collections
-                    WHERE collection_id = ?
+                    WHERE UPPER(collection_id) = ?
                     """,
                     (collection_id,),
                 ).fetchone()
 
-                if existing or get_collection(collection_id):
+                if existing:
                     await interaction.followup.send(
                         f"Collection `{collection_id}` already exists.",
                         ephemeral=True,
@@ -1041,7 +1053,7 @@ class Collection(commands.GroupCog, group_name="collection"):
                     SELECT collection_id, name, vault, series,
                            cover_url, event_details
                     FROM collections
-                    WHERE collection_id = ?
+                    WHERE UPPER(collection_id) = ?
                     """,
                     (collection_id,),
                 ).fetchone()
@@ -1070,7 +1082,7 @@ class Collection(commands.GroupCog, group_name="collection"):
                         """
                         SELECT COUNT(*) AS total
                         FROM cards
-                        WHERE collection_id = ?
+                        WHERE UPPER(collection_id) = ?
                         """,
                         (collection_id,),
                     ).fetchone()["total"]
@@ -1093,7 +1105,7 @@ class Collection(commands.GroupCog, group_name="collection"):
                         series = ?,
                         cover_url = ?,
                         event_details = ?
-                    WHERE collection_id = ?
+                    WHERE UPPER(collection_id) = ?
                     """,
                     (
                         new_name,
@@ -1157,10 +1169,8 @@ class Collection(commands.GroupCog, group_name="collection"):
         await interaction.response.defer(ephemeral=True)
 
         try:
-            current = await asyncio.to_thread(
-                get_database_collection,
-                collection_id,
-            )
+            # Use the same direct database lookup pattern as EDIT.
+            current = get_database_collection(collection_id)
 
             if not current:
                 await interaction.followup.send(
@@ -1170,11 +1180,7 @@ class Collection(commands.GroupCog, group_name="collection"):
                 )
                 return
 
-            card_count = await asyncio.to_thread(
-                get_database_card_count,
-                collection_id,
-            )
-
+            card_count = get_database_card_count(collection_id)
             legacy_count = get_legacy_card_count(collection_id)
 
             if card_count or legacy_count:
@@ -1304,8 +1310,6 @@ class CollectionView(discord.ui.View):
         self.refresh_components()
 
     async def interaction_check(self, interaction):
-        # Each user can run their own public browse command.
-        # This particular menu belongs to its original invoker.
         if interaction.user.id != self.user_id:
             await interaction.response.send_message(
                 "Please use `/collection browse` to open your own collection menu.",
