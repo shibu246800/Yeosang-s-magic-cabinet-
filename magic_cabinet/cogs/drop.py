@@ -1,6 +1,11 @@
-"""Drop command."""
+"""Drop command for Yeosang's Magic Cabinet.
+
+Loads uploaded cards from Turso automatically while retaining support for
+legacy cards stored in the Python data files.
+"""
 
 import asyncio
+import logging
 import random
 
 import discord
@@ -9,7 +14,6 @@ from discord.ext import commands
 
 from magic_cabinet.card_display import create_card_strip
 from magic_cabinet.data.collections import COLLECTIONS
-from magic_cabinet.data.drop_rates import DROP_RATES
 from magic_cabinet.data.epic import CARDS as EPIC_CARDS
 from magic_cabinet.data.limited import CARDS as LIMITED_CARDS
 from magic_cabinet.data.normal import CARDS as NORMAL_CARDS
@@ -27,6 +31,19 @@ GLIMMER_EMOTE = "<:glimmer:1554842064464773172>"
 CABINET_COLOR = discord.Color.from_str("#4E0017")
 DROP_OWNER_REWARD = 30
 
+# These are the base chances when no Event is active.
+# Event scheduling is intentionally not enabled in this version because the
+# current collections schema does not yet contain start/end timestamps.
+DROP_RATES = {
+    "★": 65,
+    "★★": 20,
+    "★★★": 9,
+    "★★★★": 6,
+}
+
+# Kept at zero until structured Event scheduling is added.
+EVENT_DROP_RATE = 0.0
+
 POSITION_EMOTES = {
     1: "<:emoji_16:1555890252118368336>",
     2: "<:emoji_17:1555890288667402241>",
@@ -40,7 +57,7 @@ RARITY_REWARDS = {
     "★★★★": 180,
 }
 
-RARITY_CARDS = {
+LEGACY_RARITY_CARDS = {
     "★": NORMAL_CARDS,
     "★★": RARE_CARDS,
     "★★★": EPIC_CARDS,
@@ -61,44 +78,198 @@ VAULT_SERIES = {
     "BG": "Golden Thread",
 }
 
+VALID_VAULTS = {"BB", "GG", "BG"}
+VALID_DROP_RARITIES = set(DROP_RATES)
+logger = logging.getLogger(__name__)
+
 
 # ── Card selection ─────────────────────────────────────
 
-def choose_rarity() -> str:
-    return random.choices(
-        list(DROP_RATES.keys()),
-        weights=list(DROP_RATES.values()),
-        k=1,
-    )[0]
+def _legacy_collection(collection_id: str) -> dict:
+    return COLLECTIONS.get(
+        collection_id,
+        {"name": "Unknown Collection", "vault": collection_id.split("_")[0]},
+    )
 
 
-def choose_drop_cards() -> list[dict]:
-    all_cards = [
-        card
-        for cards in RARITY_CARDS.values()
-        for card in cards
-    ]
+def _normalise_legacy_card(card: dict) -> dict | None:
+    """Convert a legacy Python card to the common drop-card format."""
+    try:
+        card_id = int(card["id"])
+        rarity = card["stars"]
+        collection_id = str(card["collection_id"])
+        image_url = card.get("image", "")
+    except (KeyError, TypeError, ValueError):
+        return None
 
-    if len(all_cards) < DROP_CARD_COUNT:
-        raise RuntimeError("There are not enough cards for this drop.")
+    if rarity not in VALID_DROP_RARITIES or not image_url:
+        # This also excludes Legendary cards.
+        return None
 
-    selected_cards = []
-    available_cards = all_cards.copy()
+    collection = _legacy_collection(collection_id)
+    vault = collection.get("vault", collection_id.split("_")[0])
 
-    for _ in range(DROP_CARD_COUNT):
-        selected_rarity = choose_rarity()
-        rarity_cards = [
-            card for card in available_cards
-            if card["stars"] == selected_rarity
-        ]
+    if vault not in VALID_VAULTS:
+        return None
 
-        selected_card = (
-            random.choice(rarity_cards)
-            if rarity_cards else random.choice(available_cards)
+    return {
+        "id": card_id,
+        "stars": rarity,
+        "image": image_url,
+        "collection_id": collection_id,
+        "vault": vault,
+        "name": card.get("name", f"Card {card_id}"),
+        "collection_name": collection.get("name", "Unknown Collection"),
+        "series": collection.get("series") or VAULT_SERIES.get(
+            vault, "Unknown Series"
+        ),
+        "source": "legacy",
+    }
+
+
+def _load_database_cards(selected_vaults: list[str]) -> list[dict]:
+    """Load eligible uploaded cards and their collection metadata from Turso."""
+    vaults = [vault for vault in selected_vaults if vault in VALID_VAULTS]
+    if not vaults:
+        return []
+
+    placeholders = ", ".join("?" for _ in vaults)
+    query = f"""
+        SELECT
+            c.card_id,
+            c.collection_id,
+            c.rarity,
+            c.vault,
+            c.image_url,
+            co.name AS collection_name,
+            co.series AS series
+        FROM cards AS c
+        LEFT JOIN collections AS co
+            ON co.collection_id = c.collection_id
+        WHERE c.vault IN ({placeholders})
+          AND c.rarity IN (?, ?, ?, ?)
+    """
+    parameters = tuple(vaults) + tuple(DROP_RATES.keys())
+
+    with get_connection() as connection:
+        rows = connection.execute(query, parameters).fetchall()
+
+    cards = []
+    for row in rows:
+        try:
+            card_id = int(row["card_id"])
+            rarity = row["rarity"]
+            vault = row["vault"]
+            collection_id = str(row["collection_id"])
+            image_url = row["image_url"]
+        except (KeyError, TypeError, ValueError):
+            logger.exception("Skipping malformed card row from Turso.")
+            continue
+
+        # The SQL filter is repeated here as a defensive check. In particular,
+        # Legendary cards must never enter the drop pool.
+        if rarity not in VALID_DROP_RARITIES:
+            continue
+        if vault not in vaults or not image_url:
+            continue
+
+        collection_name = row["collection_name"] or "Unknown Collection"
+        series = row["series"] or VAULT_SERIES.get(vault, "Unknown Series")
+
+        cards.append(
+            {
+                "id": card_id,
+                "stars": rarity,
+                "image": image_url,
+                "collection_id": collection_id,
+                "vault": vault,
+                "name": f"Card {card_id}",
+                "collection_name": collection_name,
+                "series": series,
+                "source": "database",
+            }
         )
 
+    return cards
+
+
+def load_drop_pool(selected_vaults: list[str]) -> list[dict]:
+    """Combine legacy and Turso cards, limited to the drop owner's vaults.
+
+    Turso rows take priority if a legacy card and database card share the same
+    numeric ID, because bag.card_id is a single global numeric identifier.
+    """
+    selected = set(selected_vaults) & VALID_VAULTS
+    if not selected:
+        return []
+
+    database_cards = _load_database_cards(sorted(selected))
+    database_ids = {card["id"] for card in database_cards}
+
+    legacy_cards = []
+    for rarity_cards in LEGACY_RARITY_CARDS.values():
+        for original_card in rarity_cards:
+            card = _normalise_legacy_card(original_card)
+            if card is None or card["vault"] not in selected:
+                continue
+            if card["id"] in database_ids:
+                continue
+            legacy_cards.append(card)
+
+    # Keep IDs unique because the Bag stores only numeric card IDs.
+    seen_ids = set(database_ids)
+    unique_legacy = []
+    for card in legacy_cards:
+        if card["id"] in seen_ids:
+            continue
+        seen_ids.add(card["id"])
+        unique_legacy.append(card)
+
+    return database_cards + unique_legacy
+
+
+def choose_drop_cards(
+    selected_vaults: list[str],
+    count: int = DROP_CARD_COUNT,
+) -> list[dict]:
+    """Choose cards using weighted rarity chances without duplicate cards."""
+    available_cards = load_drop_pool(selected_vaults)
+
+    if len(available_cards) < count:
+        raise RuntimeError(
+            "There are not enough eligible cards in the selected Vaults "
+            f"to make a {count}-card drop."
+        )
+
+    selected_cards = []
+
+    for _ in range(count):
+        cards_by_rarity = {
+            rarity: [
+                card for card in available_cards
+                if card["stars"] == rarity
+            ]
+            for rarity in DROP_RATES
+        }
+
+        available_rarities = [
+            rarity for rarity, cards in cards_by_rarity.items() if cards
+        ]
+        if not available_rarities:
+            break
+
+        selected_rarity = random.choices(
+            available_rarities,
+            weights=[DROP_RATES[rarity] for rarity in available_rarities],
+            k=1,
+        )[0]
+
+        selected_card = random.choice(cards_by_rarity[selected_rarity])
         selected_cards.append(selected_card)
         available_cards.remove(selected_card)
+
+    if len(selected_cards) != count:
+        raise RuntimeError("The drop pool could not supply three unique cards.")
 
     return selected_cards
 
@@ -106,19 +277,20 @@ def choose_drop_cards() -> list[dict]:
 # ── Collection information ────────────────────────────
 
 def get_collection(collection_id: str) -> dict:
-    return COLLECTIONS.get(
-        collection_id,
-        {"name": "Unknown Collection", "vault": "BB"},
-    )
+    return _legacy_collection(collection_id)
 
 
-def get_collection_name(collection_id: str) -> str:
+def get_collection_name(collection_id: str, card: dict | None = None) -> str:
+    if card and card.get("collection_name"):
+        return card["collection_name"]
     return get_collection(collection_id).get("name", "Unknown Collection")
 
 
-def get_series(collection_id: str) -> str:
-    collection = get_collection(collection_id)
+def get_series(collection_id: str, card: dict | None = None) -> str:
+    if card and card.get("series"):
+        return card["series"]
 
+    collection = get_collection(collection_id)
     if collection.get("series"):
         return collection["series"]
 
@@ -135,6 +307,9 @@ def get_card_image(card: dict) -> str:
 
 
 def get_card_vault(card: dict) -> str:
+    if card.get("vault"):
+        return card["vault"]
+
     collection_id = card["collection_id"]
     collection = get_collection(collection_id)
     return collection.get("vault", collection_id.split("_")[0])
@@ -232,7 +407,7 @@ def get_player_vaults(user_id: int) -> list[str]:
 
     return [
         row["vault"] for row in rows
-        if row["vault"] in {"BB", "GG", "BG"}
+        if row["vault"] in VALID_VAULTS
     ]
 
 
@@ -265,28 +440,17 @@ def process_claim_rewards(
     is_owner: bool,
 ) -> tuple[int, bool, int]:
     """Process a card claim and its rewards outside the Discord event loop."""
-
     quantity, was_new = add_to_bag(user_id, card_id)
 
     total_reward = rarity_reward
-
     if is_owner:
         total_reward += DROP_OWNER_REWARD
 
     add_glimmers(user_id, total_reward)
 
-    record_weekly_progress(
-        user_id,
-        "drops_claimed",
-        1,
-    )
-
+    record_weekly_progress(user_id, "drops_claimed", 1)
     if was_new:
-        record_weekly_progress(
-            user_id,
-            "new_cards",
-            1,
-        )
+        record_weekly_progress(user_id, "new_cards", 1)
 
     return quantity, was_new, total_reward
 
@@ -301,10 +465,8 @@ def format_card(
     rarity_emote = RARITY_EMOTES[card["stars"]]
     position_emote = POSITION_EMOTES[position]
     collection_id = card["collection_id"]
-    collection = get_collection(collection_id)
-
-    vault = collection.get("vault", collection_id.split("_")[0])
-    collection_name = collection.get("name", "Unknown Collection")
+    vault = get_card_vault(card)
+    collection_name = get_collection_name(collection_id, card)
 
     owner_has_card = int(card["id"]) in owner_card_ids
     owner_marker = f"{OWNER_EMOTE} " if owner_has_card else ""
@@ -315,7 +477,7 @@ def format_card(
     )
 
 
-# ── Card buttons ───────────────────────────────────────
+# ── Card buttons ──────────────────────────────────────
 
 class CardButton(discord.ui.Button):
 
@@ -342,7 +504,6 @@ class CardButton(discord.ui.Button):
         )
 
     async def callback(self, interaction: discord.Interaction):
-        # Acknowledge the button interaction before database work.
         await interaction.response.defer()
 
         view = self.card_view
@@ -360,8 +521,7 @@ class CardButton(discord.ui.Button):
                 return
 
             selected_vaults = await asyncio.to_thread(
-                get_player_vaults,
-                user_id,
+                get_player_vaults, user_id
             )
 
             if not selected_vaults:
@@ -379,16 +539,18 @@ class CardButton(discord.ui.Button):
 
             card_vault = get_card_vault(self.card)
 
+            # Event cards will be handled as global cards when the Event
+            # schedule is implemented. Ordinary cards require the matching
+            # player Vault.
             if card_vault not in selected_vaults:
                 await interaction.followup.send(
                     embed=discord.Embed(
                         description=(
                             f"🔒 This card belongs to the **{card_vault} Vault**.\n\n"
-                            "You haven't selected this Vault, so you cannot claim this card.\n\n"
-                            "Your selected Vaults:\n"
+                            "You haven't selected this Vault, so you cannot "
+                            "claim this card.\n\nYour selected Vaults:\n"
                             + "\n".join(
-                                f"➤ **{vault}**"
-                                for vault in selected_vaults
+                                f"➤ **{vault}**" for vault in selected_vaults
                             )
                         ),
                         color=CABINET_COLOR,
@@ -405,8 +567,9 @@ class CardButton(discord.ui.Button):
                     await interaction.followup.send(
                         embed=discord.Embed(
                             description=(
-                                "✦ You have already claimed a card from this drop.\n\n"
-                                "Only one card may be claimed per player in each drop."
+                                "✦ You have already claimed a card from this "
+                                "drop.\n\nOnly one card may be claimed per "
+                                "player in each drop."
                             ),
                             color=CABINET_COLOR,
                         ),
@@ -431,9 +594,7 @@ class CardButton(discord.ui.Button):
                 if previous_choice == self.number:
                     await interaction.followup.send(
                         embed=discord.Embed(
-                            description=(
-                                f"{OWNER_EMOTE} You are already claiming this card."
-                            ),
+                            description=f"{OWNER_EMOTE} You are already claiming this card.",
                             color=CABINET_COLOR,
                         ),
                         ephemeral=True,
@@ -442,38 +603,27 @@ class CardButton(discord.ui.Button):
 
                 if previous_choice is not None:
                     previous_button = view.get_button(previous_choice)
-
-                    if previous_button is not None:
-                        if (
-                            previous_button.claimant
-                            and previous_button.claimant.id == user_id
-                        ):
-                            previous_button.claimant = None
-                            previous_button.label = "0"
-
-                if (
-                    self.claimant is not None
-                    and self.claimant.id != user_id
-                ):
-                    previous_claimant = self.claimant
-
                     if (
-                        view.player_choices.get(previous_claimant.id)
-                        == self.number
+                        previous_button is not None
+                        and previous_button.claimant is not None
+                        and previous_button.claimant.id == user_id
                     ):
+                        previous_button.claimant = None
+                        previous_button.label = "0"
+
+                if self.claimant is not None and self.claimant.id != user_id:
+                    previous_claimant = self.claimant
+                    if view.player_choices.get(previous_claimant.id) == self.number:
                         del view.player_choices[previous_claimant.id]
 
                 self.claimant = interaction.user
                 view.player_choices[user_id] = self.number
 
             self.label = "1" if self.claimant else "0"
-
-            # Complete the deferred component interaction by updating
-            # the original drop message.
             await interaction.edit_original_response(view=view)
 
 
-# ── Drop view ──────────────────────────────────────────
+# ── Drop view ─────────────────────────────────────────
 
 class CardDropView(discord.ui.View):
 
@@ -496,19 +646,9 @@ class CardDropView(discord.ui.View):
                 return item
         return None
 
-    async def update_buttons(self):
-        if self.message is None:
-            return
-
-        try:
-            await self.message.edit(view=self)
-        except discord.NotFound:
-            pass
-
     async def on_timeout(self):
         async with self.claim_lock:
             self.expired = True
-
             for item in self.children:
                 if isinstance(item, CardButton):
                     item.disabled = True
@@ -518,7 +658,6 @@ class CardDropView(discord.ui.View):
                 await self.message.edit(view=self)
             except discord.NotFound:
                 pass
-
             await self.send_results()
 
     async def send_results(self):
@@ -538,22 +677,15 @@ class CardDropView(discord.ui.View):
             rarity_reward = get_rarity_reward(card)
             collection_id = card["collection_id"]
 
-            collection = get_collection(collection_id)
-            vault = collection.get(
-                "vault",
-                collection_id.split("_")[0],
-            )
-            collection_name = collection.get(
-                "name",
-                "Unknown Collection",
-            )
-            series_name = get_series(collection_id)
+            vault = get_card_vault(card)
+            collection_name = get_collection_name(collection_id, card)
+            series_name = get_series(collection_id, card)
             position_emote = POSITION_EMOTES[card_number]
 
             if item.claimant is None:
                 result_lines.append(
                     f"**{position_emote}**\n"
-                    f"No selections\n"
+                    "No selections\n"
                     f"-# ☆ Card ID: `{card['id']}` ☆ Collection ID: "
                     f"`{collection_id}` ({collection_name}) ☆ "
                     f"Series: {series_name} ({vault})"
@@ -561,7 +693,6 @@ class CardDropView(discord.ui.View):
                 continue
 
             claimant = item.claimant
-
             quantity, was_new, total_reward = await asyncio.to_thread(
                 process_claim_rewards,
                 claimant.id,
@@ -593,8 +724,7 @@ class CardDropView(discord.ui.View):
 
             view_line = (
                 f"[View]({image_url}) {claimant.mention}"
-                if image_url
-                else claimant.mention
+                if image_url else claimant.mention
             )
 
             result_lines.append(
@@ -621,7 +751,7 @@ class CardDropView(discord.ui.View):
         )
 
 
-# ── /drop command ──────────────────────────────────────
+# ── /drop command ─────────────────────────────────────
 
 class Drop(commands.Cog):
 
@@ -633,7 +763,6 @@ class Drop(commands.Cog):
         description="Drop three cards from the Magic Cabinet.",
     )
     async def drop(self, interaction: discord.Interaction):
-        # Acknowledge immediately before any database checks.
         await interaction.response.defer()
 
         try:
@@ -669,28 +798,24 @@ class Drop(commands.Cog):
 
             if not allowed:
                 saved_channels = await asyncio.to_thread(
-                    get_saved_drop_channels,
-                    interaction.guild_id,
+                    get_saved_drop_channels, interaction.guild_id
                 )
-
                 channel_mentions = []
-
                 for channel_id in saved_channels:
                     channel = interaction.guild.get_channel(channel_id)
-
                     if channel is not None:
                         channel_mentions.append(channel.mention)
 
                 channel_text = (
                     " • ".join(channel_mentions)
-                    if channel_mentions
-                    else "No configured Drop channels."
+                    if channel_mentions else "No configured Drop channels."
                 )
 
                 await interaction.followup.send(
                     embed=discord.Embed(
                         description=(
-                            "This command can only be used in a configured Drop channel.\n\n"
+                            "This command can only be used in a configured "
+                            "Drop channel.\n\n"
                             f"➷ {channel_text}"
                         ),
                         color=CABINET_COLOR,
@@ -699,8 +824,7 @@ class Drop(commands.Cog):
                 return
 
             selected_vaults = await asyncio.to_thread(
-                get_player_vaults,
-                interaction.user.id,
+                get_player_vaults, interaction.user.id
             )
 
             if not selected_vaults:
@@ -717,28 +841,22 @@ class Drop(commands.Cog):
                 )
                 return
 
-            cards = choose_drop_cards()
+            # Database reads and weighted selection run outside the event loop.
+            cards = await asyncio.to_thread(
+                choose_drop_cards, selected_vaults
+            )
 
             owner_card_ids = await asyncio.to_thread(
-                get_owned_card_ids,
-                interaction.user.id,
+                get_owned_card_ids, interaction.user.id
             )
 
             card_information = "\n\n".join(
-                format_card(
-                    card,
-                    owner_card_ids,
-                    position,
-                )
+                format_card(card, owner_card_ids, position)
                 for position, card in enumerate(cards, start=1)
             )
 
             card_strip = await create_card_strip(cards)
-
-            file = discord.File(
-                card_strip,
-                filename="cabinet_drop.png",
-            )
+            file = discord.File(card_strip, filename="cabinet_drop.png")
 
             embed = discord.Embed(
                 description=(
@@ -753,24 +871,32 @@ class Drop(commands.Cog):
                 ),
                 color=CABINET_COLOR,
             )
-
             embed.set_image(url="attachment://cabinet_drop.png")
 
             view = CardDropView(cards, interaction.user.id)
-
             message = await interaction.followup.send(
-                content=(
-                    f"**Oh {interaction.user.mention} is dropping! Attention!**"
-                ),
+                content=f"**Oh {interaction.user.mention} is dropping! Attention!**",
                 embed=embed,
                 file=file,
                 view=view,
                 wait=True,
             )
-
             view.message = message
 
+        except RuntimeError as error:
+            logger.warning("Drop could not be created: %s", error)
+            await interaction.followup.send(
+                embed=discord.Embed(
+                    description=(
+                        "The Cabinet doesn't have enough eligible cards "
+                        "in your selected Vaults to create this drop yet."
+                    ),
+                    color=CABINET_COLOR,
+                ),
+                ephemeral=True,
+            )
         except Exception:
+            logger.exception("Unexpected error while creating a Cabinet drop.")
             await interaction.followup.send(
                 "The Cabinet could not start this drop. Please try again.",
                 ephemeral=True,
