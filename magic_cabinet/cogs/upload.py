@@ -2,7 +2,7 @@
 import os
 import io
 from datetime import datetime, timezone
-from urllib.parse import quote
+from urllib.parse import quote, urlparse, unquote
 
 import aiohttp
 import discord
@@ -44,6 +44,8 @@ MIME_TYPES = {
     "GIF": ("gif", "image/gif"),
 }
 
+MAX_IMAGE_SIZE = 8 * 1024 * 1024
+
 
 def validate_image(data):
     try:
@@ -62,17 +64,42 @@ def validate_image(data):
         return None
 
 
-async def upload_to_supabase(data, object_path, content_type):
+def get_supabase_config():
     supabase_url = os.getenv("SUPABASE_URL")
     service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
 
     if not supabase_url or not service_key:
         raise RuntimeError("Supabase environment variables are missing.")
 
+    return supabase_url.rstrip("/"), service_key
+
+
+def make_public_url(object_path):
+    supabase_url, _ = get_supabase_config()
     encoded_path = quote(object_path, safe="/")
 
-    url = (
-        f"{supabase_url.rstrip('/')}/storage/v1/object/"
+    return (
+        f"{supabase_url}/storage/v1/object/public/"
+        f"{BUCKET_NAME}/{encoded_path}"
+    )
+
+
+def get_object_path(image_url):
+    parsed = urlparse(image_url)
+    marker = f"/object/public/{BUCKET_NAME}/"
+
+    if marker not in parsed.path:
+        raise RuntimeError("Could not identify the Supabase image path.")
+
+    return unquote(parsed.path.split(marker, 1)[1])
+
+
+async def upload_to_supabase(data, object_path, content_type):
+    supabase_url, service_key = get_supabase_config()
+    encoded_path = quote(object_path, safe="/")
+
+    upload_url = (
+        f"{supabase_url}/storage/v1/object/"
         f"{BUCKET_NAME}/{encoded_path}"
     )
 
@@ -83,58 +110,126 @@ async def upload_to_supabase(data, object_path, content_type):
         "x-upsert": "false",
     }
 
-    timeout = aiohttp.ClientTimeout(total=60)
+    timeout = aiohttp.ClientTimeout(total=90)
 
     async with aiohttp.ClientSession(timeout=timeout) as session:
         async with session.post(
-            url,
+            upload_url,
             data=data,
             headers=headers
         ) as response:
-
             if response.status not in (200, 201):
                 error = await response.text()
                 raise RuntimeError(
-                    f"Supabase upload failed: {error}"
+                    f"Supabase upload failed ({response.status}): {error}"
                 )
 
-    return (
-        f"{supabase_url.rstrip('/')}/storage/v1/object/public/"
-        f"{BUCKET_NAME}/{encoded_path}"
-    )
+        # Verify that the uploaded object can actually be retrieved.
+        async with session.get(
+            upload_url,
+            headers={
+                "Authorization": f"Bearer {service_key}",
+                "apikey": service_key,
+            }
+        ) as response:
+            if response.status != 200:
+                error = await response.text()
+                raise RuntimeError(
+                    f"Upload verification failed ({response.status}): {error}"
+                )
+
+            saved_data = await response.read()
+
+            if saved_data != data:
+                raise RuntimeError(
+                    "The uploaded image did not pass verification."
+                )
+
+    return make_public_url(object_path)
 
 
 async def delete_from_supabase(object_path):
-    supabase_url = os.getenv("SUPABASE_URL")
-    service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+    supabase_url, service_key = get_supabase_config()
 
-    if not supabase_url or not service_key:
-        return
-
-    encoded_path = quote(object_path, safe="/")
-
-    url = (
-        f"{supabase_url.rstrip('/')}/storage/v1/object/"
-        f"{BUCKET_NAME}/{encoded_path}"
-    )
+    # Supabase Storage deletes objects using bucket + prefixes.
+    url = f"{supabase_url}/storage/v1/object/{BUCKET_NAME}"
 
     headers = {
         "Authorization": f"Bearer {service_key}",
         "apikey": service_key,
+        "Content-Type": "application/json",
     }
 
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.delete(url, headers=headers):
-                pass
-    except Exception:
-        pass
+    payload = {
+        "prefixes": [object_path]
+    }
+
+    timeout = aiohttp.ClientTimeout(total=60)
+
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.delete(
+            url,
+            json=payload,
+            headers=headers
+        ) as response:
+            if response.status not in (200, 204):
+                error = await response.text()
+                raise RuntimeError(
+                    f"Supabase deletion failed ({response.status}): {error}"
+                )
+
+
+def get_card(card_id, collection_id):
+    with get_connection() as conn:
+        return conn.execute(
+            """
+            SELECT card_id, collection_id, rarity, vault, image_url
+            FROM cards
+            WHERE card_id = ? AND collection_id = ?
+            """,
+            (card_id, collection_id)
+        ).fetchone()
 
 
 class Upload(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+
+    def is_owner(self, interaction):
+        return interaction.user.id == OWNER_ID
+
+    async def check_image(self, interaction, attachment):
+        if attachment.size > MAX_IMAGE_SIZE:
+            await interaction.followup.send(
+                "Image must be smaller than 8 MB.",
+                ephemeral=True
+            )
+            return None
+
+        try:
+            data = await attachment.read()
+        except Exception:
+            await interaction.followup.send(
+                "I couldn't read that attachment.",
+                ephemeral=True
+            )
+            return None
+
+        image_info = validate_image(data)
+
+        if not image_info:
+            await interaction.followup.send(
+                "Unsupported image. Use JPEG, PNG, WEBP or GIF.",
+                ephemeral=True
+            )
+            return None
+
+        return data, image_info
+
+    # --------------------------------------------------
+    # UPLOAD
+    # --------------------------------------------------
 
     @app_commands.command(
         name="upload",
@@ -161,7 +256,7 @@ class Upload(commands.Cog):
         vault: app_commands.Choice[str],
     ):
 
-        if interaction.user.id != OWNER_ID:
+        if not self.is_owner(interaction):
             await interaction.response.send_message(
                 "Only the bot owner can upload cards.",
                 ephemeral=True
@@ -177,31 +272,11 @@ class Upload(commands.Cog):
             )
             return
 
-        if card_pic.size > 8 * 1024 * 1024:
-            await interaction.followup.send(
-                "Image must be smaller than 8 MB.",
-                ephemeral=True
-            )
+        checked = await self.check_image(interaction, card_pic)
+        if not checked:
             return
 
-        try:
-            data = await card_pic.read()
-        except Exception:
-            await interaction.followup.send(
-                "I couldn't read that attachment.",
-                ephemeral=True
-            )
-            return
-
-        image_info = validate_image(data)
-
-        if not image_info:
-            await interaction.followup.send(
-                "Unsupported image. Use JPEG, PNG, WEBP or GIF.",
-                ephemeral=True
-            )
-            return
-
+        data, image_info = checked
         extension, content_type = image_info
 
         selected_rarity = rarity.value
@@ -209,7 +284,6 @@ class Upload(commands.Cog):
 
         try:
             with get_connection() as conn:
-
                 collection = conn.execute(
                     """
                     SELECT collection_id, vault
@@ -234,11 +308,7 @@ class Upload(commands.Cog):
                     return
 
                 existing_card = conn.execute(
-                    """
-                    SELECT card_id
-                    FROM cards
-                    WHERE card_id = ?
-                    """,
+                    "SELECT card_id FROM cards WHERE card_id = ?",
                     (card_id,)
                 ).fetchone()
 
@@ -300,6 +370,12 @@ class Upload(commands.Cog):
                 content_type
             )
         except Exception as error:
+            # Remove an incomplete upload if verification failed.
+            try:
+                await delete_from_supabase(object_path)
+            except Exception:
+                pass
+
             await interaction.followup.send(
                 f"Artwork upload failed: {error}",
                 ephemeral=True
@@ -311,12 +387,8 @@ class Upload(commands.Cog):
                 conn.execute(
                     """
                     INSERT INTO cards (
-                        card_id,
-                        collection_id,
-                        rarity,
-                        vault,
-                        image_url,
-                        created_at
+                        card_id, collection_id, rarity,
+                        vault, image_url, created_at
                     )
                     VALUES (?, ?, ?, ?, ?, ?)
                     """,
@@ -332,7 +404,10 @@ class Upload(commands.Cog):
                 conn.commit()
 
         except Exception as error:
-            await delete_from_supabase(object_path)
+            try:
+                await delete_from_supabase(object_path)
+            except Exception:
+                pass
 
             await interaction.followup.send(
                 f"Card couldn't be saved to the database: {error}",
@@ -342,6 +417,7 @@ class Upload(commands.Cog):
 
         embed = discord.Embed(
             title="Card Uploaded Successfully!",
+            description="Artwork was uploaded and verified in Supabase.",
             color=discord.Color.from_str("#4E0017")
         )
 
@@ -349,8 +425,229 @@ class Upload(commands.Cog):
         embed.add_field(name="Collection", value=collection_id)
         embed.add_field(name="Vault", value=selected_vault)
         embed.add_field(name="Rarity", value=selected_rarity)
-
         embed.set_thumbnail(url=image_url)
+
+        await interaction.followup.send(
+            embed=embed,
+            ephemeral=True
+        )
+
+    # --------------------------------------------------
+    # EDIT CARD
+    # --------------------------------------------------
+
+    @app_commands.command(
+        name="edit-card",
+        description="Replace a card's artwork or change its rarity."
+    )
+    @app_commands.describe(
+        card_id="The numeric card ID",
+        collection_id="The collection ID",
+        card_pic="Replacement artwork",
+        rarity="New rarity (optional)"
+    )
+    @app_commands.choices(rarity=RARITY_CHOICES)
+    async def edit_card(
+        self,
+        interaction: discord.Interaction,
+        card_id: int,
+        collection_id: str,
+        card_pic: discord.Attachment,
+        rarity: app_commands.Choice[str] = None,
+    ):
+
+        if not self.is_owner(interaction):
+            await interaction.response.send_message(
+                "Only the bot owner can edit cards.",
+                ephemeral=True
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+
+        checked = await self.check_image(interaction, card_pic)
+        if not checked:
+            return
+
+        data, image_info = checked
+        extension, content_type = image_info
+
+        try:
+            card = get_card(card_id, collection_id)
+
+            if not card:
+                await interaction.followup.send(
+                    "I couldn't find that card in this collection.",
+                    ephemeral=True
+                )
+                return
+
+            new_rarity = rarity.value if rarity else card["rarity"]
+
+            if new_rarity != card["rarity"]:
+                with get_connection() as conn:
+                    rarity_count = conn.execute(
+                        """
+                        SELECT COUNT(*) AS total
+                        FROM cards
+                        WHERE collection_id = ?
+                        AND rarity = ?
+                        AND card_id != ?
+                        """,
+                        (collection_id, new_rarity, card_id)
+                    ).fetchone()["total"]
+
+                if rarity_count >= RARITY_LIMITS[new_rarity]:
+                    await interaction.followup.send(
+                        "That rarity has reached its collection limit.",
+                        ephemeral=True
+                    )
+                    return
+
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
+
+            new_object_path = (
+                f"{card['vault']}/{collection_id}/"
+                f"{card_id}_edited_{timestamp}.{extension}"
+            )
+
+            new_image_url = await upload_to_supabase(
+                data,
+                new_object_path,
+                content_type
+            )
+
+        except Exception as error:
+            await interaction.followup.send(
+                f"Card edit failed: {error}",
+                ephemeral=True
+            )
+            return
+
+        try:
+            with get_connection() as conn:
+                conn.execute(
+                    """
+                    UPDATE cards
+                    SET rarity = ?, image_url = ?
+                    WHERE card_id = ? AND collection_id = ?
+                    """,
+                    (
+                        new_rarity,
+                        new_image_url,
+                        card_id,
+                        collection_id
+                    )
+                )
+                conn.commit()
+
+        except Exception as error:
+            try:
+                await delete_from_supabase(new_object_path)
+            except Exception:
+                pass
+
+            await interaction.followup.send(
+                f"Database update failed: {error}",
+                ephemeral=True
+            )
+            return
+
+        # The database now points to the new image.
+        # Remove the old image afterwards.
+        try:
+            old_object_path = get_object_path(card["image_url"])
+            await delete_from_supabase(old_object_path)
+            cleanup_message = "Old artwork removed."
+        except Exception as error:
+            cleanup_message = (
+                f"New artwork saved, but old artwork cleanup failed: {error}"
+            )
+
+        embed = discord.Embed(
+            title="Card Edited Successfully!",
+            description=cleanup_message,
+            color=discord.Color.from_str("#4E0017")
+        )
+
+        embed.add_field(name="Card ID", value=str(card_id))
+        embed.add_field(name="Collection", value=collection_id)
+        embed.add_field(name="Rarity", value=new_rarity)
+        embed.set_thumbnail(url=new_image_url)
+
+        await interaction.followup.send(
+            embed=embed,
+            ephemeral=True
+        )
+
+    # --------------------------------------------------
+    # DELETE CARD
+    # --------------------------------------------------
+
+    @app_commands.command(
+        name="delete-card",
+        description="Permanently delete a regular card."
+    )
+    @app_commands.describe(
+        card_id="The numeric card ID",
+        collection_id="The collection ID"
+    )
+    async def delete_card(
+        self,
+        interaction: discord.Interaction,
+        card_id: int,
+        collection_id: str,
+    ):
+
+        if not self.is_owner(interaction):
+            await interaction.response.send_message(
+                "Only the bot owner can delete cards.",
+                ephemeral=True
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+
+        try:
+            card = get_card(card_id, collection_id)
+
+            if not card:
+                await interaction.followup.send(
+                    "I couldn't find that card in this collection.",
+                    ephemeral=True
+                )
+                return
+
+            object_path = get_object_path(card["image_url"])
+
+            # Remove the image first. If this fails, keep the database row.
+            await delete_from_supabase(object_path)
+
+            with get_connection() as conn:
+                conn.execute(
+                    """
+                    DELETE FROM cards
+                    WHERE card_id = ? AND collection_id = ?
+                    """,
+                    (card_id, collection_id)
+                )
+                conn.commit()
+
+        except Exception as error:
+            await interaction.followup.send(
+                f"Card deletion failed: {error}",
+                ephemeral=True
+            )
+            return
+
+        embed = discord.Embed(
+            title="Card Deleted Successfully!",
+            description="The card record and its Supabase artwork were deleted.",
+            color=discord.Color.from_str("#4E0017")
+        )
+
+        embed.add_field(name="Card ID", value=str(card_id))
+        embed.add_field(name="Collection", value=collection_id)
 
         await interaction.followup.send(
             embed=embed,
