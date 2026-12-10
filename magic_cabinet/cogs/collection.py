@@ -237,7 +237,7 @@ def get_collection(collection_id):
 # ============================================================
 
 def get_collection_cards(collection_id):
-    collection_id = str(collection_id)
+    collection_id = str(collection_id).strip()
 
     cards = [
         {
@@ -246,7 +246,8 @@ def get_collection_cards(collection_id):
             "stars": card.get("stars"),
         }
         for card in LEGACY_CARDS
-        if str(card.get("collection_id")) == collection_id
+        if str(card.get("collection_id", "")).upper()
+        == collection_id.upper()
     ]
 
     try:
@@ -256,10 +257,10 @@ def get_collection_cards(collection_id):
                 SELECT card_id, collection_id, rarity,
                        vault, image_url
                 FROM cards
-                WHERE collection_id = ?
+                WHERE UPPER(collection_id) = ?
                 ORDER BY card_id
                 """,
-                (collection_id,),
+                (collection_id.upper(),),
             ).fetchall()
 
         existing_ids = {str(card["id"]) for card in cards}
@@ -523,6 +524,12 @@ def _build_collection_board_sync(collection, owned_ids):
             image = _download_image(card.get("image"))
 
             if image is None:
+                print(
+                    f"[COLLECTION BOARD] Missing image for "
+                    f"collection={collection_id}, card={card_id}, "
+                    f"url={card.get('image')}"
+                )
+
                 image = Image.new(
                     "RGB",
                     (CARD_WIDTH, CARD_HEIGHT),
@@ -601,9 +608,24 @@ async def build_collection_board(collection, owned_ids):
     collection_id = str(collection.get("id"))
     owned_ids = {str(card_id) for card_id in owned_ids}
 
+    # Always fetch the latest database card records.
+    cards = get_collection_cards(collection_id)
+
+    # Include the current card records in the cache key.
+    # Adding or editing a card therefore creates a new board.
+    cards_signature = tuple(
+        (
+            str(card.get("id")),
+            str(card.get("image")),
+            str(card.get("stars")),
+        )
+        for card in cards
+    )
+
     cache_key = (
         collection_id,
         tuple(sorted(owned_ids)),
+        cards_signature,
     )
 
     cached = _COLLECTION_BOARD_CACHE.get(cache_key)
@@ -615,7 +637,7 @@ async def build_collection_board(collection, owned_ids):
 
     urls = [
         card.get("image")
-        for card in get_collection_cards(collection_id)
+        for card in cards
         if card.get("image")
     ]
 
@@ -1169,7 +1191,6 @@ class Collection(commands.GroupCog, group_name="collection"):
         await interaction.response.defer(ephemeral=True)
 
         try:
-            # Use the same direct database lookup pattern as EDIT.
             current = get_database_collection(collection_id)
 
             if not current:
@@ -1232,7 +1253,6 @@ class Collection(commands.GroupCog, group_name="collection"):
         description="Browse all Magic Cabinet collections.",
     )
     async def browse(self, interaction: discord.Interaction):
-        # No owner or administrator restriction here.
         await interaction.response.defer()
 
         try:
