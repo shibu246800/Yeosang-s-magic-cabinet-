@@ -147,9 +147,7 @@ def initialize_database():
 
     statements = [
 
-        # -------------------------------------------------
         # EXISTING TABLES
-        # -------------------------------------------------
 
         """
         CREATE TABLE IF NOT EXISTS drop_channels (
@@ -339,9 +337,7 @@ def initialize_database():
         )
         """,
 
-        # -------------------------------------------------
-        # NEW COLLECTION TABLE
-        # -------------------------------------------------
+        # COLLECTIONS
 
         """
         CREATE TABLE IF NOT EXISTS collections (
@@ -356,9 +352,7 @@ def initialize_database():
         )
         """,
 
-        # -------------------------------------------------
-        # NEW REGULAR CARD TABLE
-        # -------------------------------------------------
+        # REGULAR CARDS
 
         """
         CREATE TABLE IF NOT EXISTS cards (
@@ -373,17 +367,80 @@ def initialize_database():
         )
         """,
 
+        # EVENT SYSTEM
+
+        """
+        CREATE TABLE IF NOT EXISTS events (
+            event_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+
+            status TEXT NOT NULL DEFAULT 'draft'
+                CHECK (
+                    status IN (
+                        'draft',
+                        'approved',
+                        'scheduled',
+                        'active',
+                        'expired',
+                        'disabled'
+                    )
+                ),
+
+            activation_mode TEXT NOT NULL DEFAULT 'scheduled'
+                CHECK (
+                    activation_mode IN ('scheduled', 'manual')
+                ),
+
+            start_at TEXT,
+            duration_seconds INTEGER,
+
+            approved INTEGER NOT NULL DEFAULT 0
+                CHECK (approved IN (0, 1)),
+
+            manual_disabled INTEGER NOT NULL DEFAULT 0
+                CHECK (manual_disabled IN (0, 1)),
+
+            manually_activated INTEGER NOT NULL DEFAULT 0
+                CHECK (manually_activated IN (0, 1)),
+
+            approved_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """,
+
+        # EVENT COLLECTION ASSOCIATIONS
+
+        """
+        CREATE TABLE IF NOT EXISTS event_collections (
+            event_id TEXT NOT NULL,
+            collection_id TEXT NOT NULL,
+
+            PRIMARY KEY (event_id, collection_id)
+        )
+        """,
+
+        # INDIVIDUAL COLLECTION EVENT RATES
+
+        """
+        CREATE TABLE IF NOT EXISTS event_collection_rates (
+            event_id TEXT NOT NULL,
+            collection_id TEXT NOT NULL,
+
+            drop_rate REAL NOT NULL DEFAULT 0
+                CHECK (drop_rate >= 0 AND drop_rate <= 5),
+
+            PRIMARY KEY (event_id, collection_id)
+        )
+        """,
     ]
 
     with get_connection() as connection:
 
-        # Create all tables.
         for statement in statements:
             connection.execute(statement)
 
-        # -------------------------------------------------
-        # CARD INDEX
-        # -------------------------------------------------
+        # CARD INDEXES
 
         connection.execute("""
             CREATE INDEX IF NOT EXISTS idx_cards_collection
@@ -395,9 +452,29 @@ def initialize_database():
             ON cards(vault, rarity)
         """)
 
-        # -------------------------------------------------
-        # EXISTING BOOSTER MIGRATION
-        # -------------------------------------------------
+        # EVENT INDEXES
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_events_status
+            ON events(status)
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_events_schedule
+            ON events(start_at)
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_event_collections_collection
+            ON event_collections(collection_id)
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_event_rates_collection
+            ON event_collection_rates(collection_id)
+        """)
+
+        # BOOSTER MIGRATION
 
         booster_columns = {
             row["name"]
@@ -418,9 +495,7 @@ def initialize_database():
                 ADD COLUMN source TEXT NOT NULL DEFAULT 'daily'
             """)
 
-        # -------------------------------------------------
         # EARN DATA MIGRATION
-        # -------------------------------------------------
 
         earn_columns = {
             row["name"]
@@ -450,7 +525,6 @@ def initialize_database():
                     f"[TURSO] Added earn_data column: {column}"
                 )
 
-        # Preserve existing cooldown timestamps.
         connection.execute(
             """
             UPDATE earn_data
@@ -464,3 +538,4 @@ def initialize_database():
     print("[TURSO] Collection storage initialized.")
     print("[TURSO] Card storage initialized.")
     print("[TURSO] Earn database migration checked.")
+    print("[TURSO] Event storage initialized.")
