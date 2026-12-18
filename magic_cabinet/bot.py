@@ -224,6 +224,7 @@ class MagicCabinetBot(commands.Bot):
             "magic_cabinet.cogs.album",
             "magic_cabinet.cogs.merge",
             "magic_cabinet.cogs.upload",
+            "magic_cabinet.cogs.event",
         ]
 
         for extension in extensions:
