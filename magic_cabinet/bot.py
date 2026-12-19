@@ -23,6 +23,17 @@ if not TOKEN:
 
 
 # ---------------------------------------------------------
+# VERSION DIAGNOSTIC
+# ---------------------------------------------------------
+
+print("=" * 50)
+print("MAGIC CABINET DIAGNOSTICS")
+print("DISCORD.PY VERSION:", discord.__version__)
+print("PYTHON VERSION:", os.sys.version)
+print("=" * 50)
+
+
+# ---------------------------------------------------------
 # HEALTH SERVER
 # ---------------------------------------------------------
 
@@ -66,8 +77,12 @@ def test_turso_connection():
 # COMMAND ACCESS CONTROL
 # ---------------------------------------------------------
 
-def check_command_access(guild_id: int, user_id: int, command_name: str):
-    """Run all synchronous access-control database queries."""
+def check_command_access(
+    guild_id: int,
+    user_id: int,
+    command_name: str,
+):
+    """Run synchronous access-control database queries."""
 
     with get_connection() as connection:
         setup_result = connection.execute(
@@ -107,6 +122,7 @@ class CabinetCommandTree(app_commands.CommandTree):
         self,
         interaction: discord.Interaction,
     ) -> bool:
+
         command = interaction.command
 
         if command is None:
@@ -162,11 +178,13 @@ class CabinetCommandTree(app_commands.CommandTree):
                 f"check the database: {type(error).__name__}: {error}"
             )
 
-            await interaction.response.send_message(
-                "🔒 The Cabinet could not verify your access "
-                "right now. Please try again later.",
-                ephemeral=True,
-            )
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "🔒 The Cabinet could not verify your access "
+                    "right now. Please try again later.",
+                    ephemeral=True,
+                )
+
             return False
 
 
@@ -256,6 +274,29 @@ async def on_ready():
     print(f"Magic Cabinet is online as {bot.user}")
 
 
+@bot.listen("on_interaction")
+async def interaction_diagnostic(interaction: discord.Interaction):
+    """Log incoming component interactions for debugging."""
+
+    try:
+        if interaction.type == discord.InteractionType.component:
+            custom_id = (
+                interaction.data.get("custom_id", "unknown")
+                if interaction.data
+                else "unknown"
+            )
+
+            print(
+                "[COMPONENT RECEIVED] "
+                f"User: {interaction.user.id} | "
+                f"Custom ID: {custom_id} | "
+                f"Type: {interaction.data.get('component_type', 'unknown')}"
+            )
+
+    except Exception:
+        print("[COMPONENT DIAGNOSTIC] Could not inspect interaction.")
+
+
 @bot.event
 async def on_guild_join(guild):
     arrival_message = """..."""
@@ -269,5 +310,9 @@ async def on_guild_join(guild):
     except discord.Forbidden:
         pass
 
+
+# ---------------------------------------------------------
+# START BOT
+# ---------------------------------------------------------
 
 bot.run(TOKEN)
