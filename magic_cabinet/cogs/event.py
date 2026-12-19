@@ -263,8 +263,6 @@ def activate_event(event_id):
             "The maximum is 5%."
         )
 
-    # Activate Now starts the duration from this moment,
-    # regardless of the event's original activation mode.
     now = utc_now()
     now_value = to_db_time(now)
 
@@ -512,7 +510,6 @@ def scheduler_tick():
     for event in events:
         event_id = event["event_id"]
 
-        # Manual disable always overrides automatic scheduling.
         if event["manual_disabled"]:
             continue
 
@@ -671,11 +668,11 @@ def event_embed(event_id=None):
 
 
 # =========================================================
-# ASYNC PANEL LOADER
+# ASYNC PANEL LOADER — CORRECTED
 # =========================================================
 
-def load_panel(event_id=None):
-    """Load database-backed panel information off the event loop."""
+def load_panel_data(event_id=None):
+    """Load database information in a background thread."""
 
     embed = event_embed(event_id)
     events = get_events()
@@ -692,12 +689,29 @@ def load_panel(event_id=None):
         else []
     )
 
-    return embed, EventSettingsView(
+    return embed, events, collections, assigned
+
+
+async def build_panel(event_id=None):
+    """
+    Load database data in a background thread.
+    Create Discord UI components on the running event loop.
+    """
+
+    embed, events, collections, assigned = await asyncio.to_thread(
+        load_panel_data,
+        event_id,
+    )
+
+    # IMPORTANT: Never move this View construction into to_thread().
+    view = EventSettingsView(
         selected_event_id=event_id,
         events=events,
         available_collections=collections,
         assigned_collections=assigned,
     )
+
+    return embed, view
 
 
 # =========================================================
@@ -794,10 +808,7 @@ class CreateEventModal(discord.ui.Modal, title="Create Event"):
                 days,
             )
 
-            embed, view = await asyncio.to_thread(
-                load_panel,
-                event_id,
-            )
+            embed, view = await build_panel(event_id)
 
             await interaction.followup.send(
                 embed=embed,
@@ -853,10 +864,7 @@ class RateModal(discord.ui.Modal, title="Set Collection Drop Rate"):
                 value,
             )
 
-            embed, view = await asyncio.to_thread(
-                load_panel,
-                self.event_id,
-            )
+            embed, view = await build_panel(self.event_id)
 
             await interaction.followup.send(
                 embed=embed,
@@ -921,10 +929,7 @@ class EventPicker(discord.ui.Select):
         await interaction.response.defer()
 
         try:
-            embed, view = await asyncio.to_thread(
-                load_panel,
-                self.values[0],
-            )
+            embed, view = await build_panel(self.values[0])
 
             await interaction.edit_original_response(
                 embed=embed,
@@ -992,10 +997,7 @@ class EventCollectionPicker(discord.ui.Select):
                 self.values,
             )
 
-            embed, view = await asyncio.to_thread(
-                load_panel,
-                self.event_id,
-            )
+            embed, view = await build_panel(self.event_id)
 
             await interaction.followup.send(
                 "🌸 Collections saved.",
@@ -1054,8 +1056,6 @@ class RateCollectionPicker(discord.ui.Select):
             )
             return
 
-        # The collection name is already stored in the select options.
-        # No database query is needed before opening the modal.
         selected_option = next(
             (
                 option for option in self.options
@@ -1105,8 +1105,6 @@ class EventSettingsView(discord.ui.View):
 
         self.selected_event_id = selected_event_id
 
-        # These are passed in from load_panel().
-        # View construction performs no database calls.
         events = events or []
         available_collections = available_collections or []
         assigned_collections = assigned_collections or []
@@ -1133,9 +1131,8 @@ class EventSettingsView(discord.ui.View):
         return True
 
     async def refresh_panel(self, interaction):
-        embed, view = await asyncio.to_thread(
-            load_panel,
-            self.selected_event_id,
+        embed, view = await build_panel(
+            self.selected_event_id
         )
 
         await interaction.edit_original_response(
@@ -1150,7 +1147,6 @@ class EventSettingsView(discord.ui.View):
         row=2,
     )
     async def create_event(self, interaction, button):
-        # A modal must be the immediate response.
         await interaction.response.send_modal(
             CreateEventModal()
         )
@@ -1241,7 +1237,6 @@ class EventSettingsView(discord.ui.View):
             )
             return
 
-        # Acknowledge immediately; database reads happen in a thread.
         await interaction.response.defer(ephemeral=True)
 
         try:
@@ -1404,14 +1399,10 @@ class Event(commands.Cog):
             )
             return
 
-        # Acknowledge the slash command immediately.
         await interaction.response.defer(ephemeral=True)
 
         try:
-            embed, view = await asyncio.to_thread(
-                load_panel,
-                None,
-            )
+            embed, view = await build_panel(None)
 
             await interaction.followup.send(
                 embed=embed,
