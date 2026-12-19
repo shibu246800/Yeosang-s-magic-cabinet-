@@ -27,46 +27,40 @@ MAX_DAILY_ACTIVATIONS = 2
 
 BOOSTERS = {
     "sunflare": {
-        "name": "Sunflare",
-        "emote": "<:sunflare:1556516883707068446>",
-        "description": "Selling eligible cards gives 2× Glimmers.",
-        "price": 30000,
-        "uses": None,
-    },
-    "moonveil": {
-        "name": "Moonveil",
-        "emote": "<:moonveil:1556516914539532288>",
-        "description": "Next drops cannot give cards you already own.",
-        "price": 25000,
-        "uses": 10,
-    },
-    "starbox": {
-        "name": "Starbox",
-        "emote": "<:starbox:1556516943232499782>",
-        "description": (
-            "Choose a Card ID and receive 4 copies "
-            "for a small Glimmer fee."
-        ),
-        "price": 40000,
-        "uses": 1,
-    },
-    "glimmerfall": {
-        "name": "Glimmerfall",
-        "emote": "<:glimmerfall:1556516968306053230>",
-        "description": (
-            "Successful card claims give 2× normal "
-            "/drop Glimmer rewards."
-        ),
-        "price": 35000,
-        "uses": None,
-    },
-    "dreamstep": {
-        "name": "Dreamstep",
-        "emote": "<:dreamstep:1556516993803354195>",
-        "description": "Your next successful drop gives 1 extra card.",
-        "price": 20000,
-        "uses": 1,
-    },
+    "name": "Sunflare",
+    "emote": "<:sunflare:1556516883707068446>",
+    "description": "Successful Gambling gives 2× Glimmers.",
+    "price": 30000,
+    "uses": None,
+},
+"moonveil": {
+    "name": "Moonveil",
+    "emote": "<:moonveil:1556516914539532288>",
+    "description": "Next drops cannot give cards you already own.",
+    "price": 40000,
+    "uses": 10,
+},
+"starbox": {
+    "name": "Starbox",
+    "emote": "<:starbox:1556516943232499782>",
+    "description": "Choose a Card ID and receive 4 copies for 1,000 Glimmers.",
+    "price": 50000,
+    "uses": 1,
+},
+"glimmerfall": {
+    "name": "Glimmerfall",
+    "emote": "<:glimmerfall:1556516968306053230>",
+    "description": "Successful card claims give 2× normal /drop Glimmer rewards.",
+    "price": 10000,
+    "uses": None,
+},
+"dreamstep": {
+    "name": "Dreamstep",
+    "emote": "<:dreamstep:1556516993803354195>",
+    "description": "Your next successful drop gives 1 extra card.",
+    "price": 10000,
+    "uses": 1,
+},
 }
 
 
@@ -591,7 +585,9 @@ class ActivateView(discord.ui.View):
 
                     source_count = counts.get(source, 0)
 
-                    if source_count >= 1:
+                    if source_limit = 1 if source == "daily" else 2
+
+                        if source_count >= source_limit:
                         if source == "daily":
                             message = (
                                 "✦ You have already activated "
