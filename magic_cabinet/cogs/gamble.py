@@ -287,6 +287,11 @@ def _set_event(guild_id: int, event_type: str, value: str = "", duration: int = 
 
 
 def _active_sunflare(user_id: int) -> bool:
+    """Return whether the player has an activated, unexpired Sunflare.
+
+    NULL uses_remaining represents an unlimited-use ticket for its active
+    24-hour window. Finite tickets are also supported defensively.
+    """
     try:
         with get_connection() as db:
             cols = {r["name"] for r in db.execute("PRAGMA table_info(booster_tickets)").fetchall()}
@@ -296,7 +301,8 @@ def _active_sunflare(user_id: int) -> bool:
             row = db.execute("""SELECT ticket_id FROM booster_tickets
                 WHERE user_id = ? AND LOWER(booster_id) = 'sunflare'
                 AND activated_at IS NOT NULL AND expires_at > ?
-                AND uses_remaining > 0 ORDER BY activated_at ASC LIMIT 1""",
+                AND (uses_remaining IS NULL OR uses_remaining > 0)
+                ORDER BY activated_at ASC LIMIT 1""",
                 (user_id, _now())).fetchone()
             return row is not None
     except Exception:
@@ -434,19 +440,25 @@ def _apply_sale(
                 cols = {r["name"] for r in db.execute("PRAGMA table_info(booster_tickets)").fetchall()}
                 required = {"ticket_id", "user_id", "booster_id", "expires_at", "activated_at", "uses_remaining"}
                 if required.issubset(cols):
-                    ticket = db.execute("""SELECT ticket_id FROM booster_tickets
+                    ticket = db.execute("""SELECT ticket_id, uses_remaining FROM booster_tickets
                         WHERE user_id = ? AND LOWER(booster_id) = 'sunflare'
-                        AND activated_at IS NOT NULL AND expires_at > ? AND uses_remaining > 0
+                        AND activated_at IS NOT NULL AND expires_at > ?
+                        AND (uses_remaining IS NULL OR uses_remaining > 0)
                         ORDER BY activated_at ASC LIMIT 1""", (user_id, _now())).fetchone()
                     if ticket:
-                        db.execute(
-                            "UPDATE booster_tickets SET uses_remaining = uses_remaining - 1 WHERE ticket_id = ?",
-                            (ticket["ticket_id"],),
-                        )
+                        # Unlimited Sunflare (NULL uses_remaining) lasts for its
+                        # activated 24-hour window and is not consumed per sale.
+                        if ticket["uses_remaining"] is not None:
+                            db.execute(
+                                "UPDATE booster_tickets SET uses_remaining = CASE "
+                                "WHEN uses_remaining > 0 THEN uses_remaining - 1 "
+                                "ELSE uses_remaining END WHERE ticket_id = ?",
+                                (ticket["ticket_id"],),
+                            )
                         raw_total *= 2
                         sunflare_used = True
             except Exception:
-                log.exception("Sunflare could not be consumed; paying the normal offer.")
+                log.exception("Sunflare lookup failed; paying the normal offer.")
 
         db.execute("""INSERT INTO balances (user_id, glimmers) VALUES (?, ?)
             ON CONFLICT(user_id) DO UPDATE SET glimmers = balances.glimmers + excluded.glimmers""",
@@ -496,7 +508,11 @@ class SaleView(discord.ui.View):
                 f"-# {line['unit_price']} {GLIMMER} each · **{line['line_total']} {GLIMMER}**"
             )
         bonus_text = f"\n\n🎁 **{self.special_name}:** +{self.bonus:,} {GLIMMER}" if self.bonus else ""
-        sunflare_text = "\n🔥 **Sunflare active:** payout will be doubled." if self.sunflare_available else ""
+        sunflare_text = (
+            "\n\n🔥 **SUNFLARE DETECTED!** The Gambler notices your active booster. "
+            "“Well, well… you've come prepared. Your accepted payout will be doubled!”"
+            if self.sunflare_available else ""
+        )
         mood = _get_mood(self.guild_id)
         embed = discord.Embed(
             title="🎩 The Gambler's Offer",
@@ -506,7 +522,7 @@ class SaleView(discord.ui.View):
                 + f"{bonus_text}{sunflare_text}\n\n"
                 f"**Guaranteed card value:** {self.base:,} {GLIMMER}\n"
                 f"**Offer total:** {self.base + self.bonus:,} {GLIMMER}"
-                + (f"\n**With Sunflare:** {(self.base + self.bonus) * 2:,} {GLIMMER}" if self.sunflare_available else "")
+                + (f"\n**Sunflare payout (2×):** {(self.base + self.bonus) * 2:,} {GLIMMER}" if self.sunflare_available else "")
                 + f"\n\n-# Gambler's mood: **{mood}%**"
                 + "\n-# Legendary cards are never accepted. Your Album copy is protected."
             ),
@@ -551,7 +567,7 @@ class SaleView(discord.ui.View):
                 f"Your successful trades: **{stats['successful_sales']}**"
             )
             if sunflare:
-                description += "\n🔥 Sunflare doubled your payout!"
+                description += "\n🔥 **Sunflare activated for this deal:** your accepted payout was doubled!"
             if milestone:
                 milestone_bonus = {10: 250, 20: 500, 50: 1500, 100: 4000, 200: 10000}[stats["successful_sales"]]
                 await asyncio.to_thread(_credit_glimmers, self.user_id, milestone_bonus)
