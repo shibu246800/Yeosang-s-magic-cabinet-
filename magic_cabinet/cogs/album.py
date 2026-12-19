@@ -1,3 +1,4 @@
+
 """Magic Cabinet personal album."""
 
 import asyncio
@@ -23,6 +24,20 @@ PAGE_SIZE = 8
 ONGOING = "<:ongoing:1554879618199199804>"
 UNCLAIMED = "<:rewardsu:1554880110811680798>"
 CLAIMED = "<:cutepeach:1554880440534573108>"
+
+FIRST_IMAGE = (
+    "https://raw.githubusercontent.com/shibu246800/"
+    "Yeosang-s-magic-cabinet-/refs/heads/main/"
+    "magic_cabinet/cogs/profile/"
+    "file_000000003db08211ad3ae967854e2c2a.png"
+)
+
+LAST_IMAGE = (
+    "https://raw.githubusercontent.com/shibu246800/"
+    "Yeosang-s-magic-cabinet-/refs/heads/main/"
+    "magic_cabinet/cogs/profile/"
+    "Untitled4_20261219174501.png"
+)
 
 VAULT_NAMES = {
     "BB": "VELVET MOON",
@@ -76,7 +91,7 @@ def get_collection_vault(collection):
 # ── Album database ─────────────────────────────────────
 
 def get_player_progress(user_id):
-    """Fetch album ownership and claimed rewards in one database connection."""
+    """Fetch album ownership and claimed rewards."""
 
     with get_connection() as connection:
         rows = connection.execute(
@@ -101,6 +116,26 @@ def get_player_progress(user_id):
     claimed_collections = {str(row[0]) for row in claimed_rows}
 
     return owned_ids, claimed_collections
+
+
+# ── Player-specific collections ────────────────────────
+
+def get_player_collections(collections, owned_ids, claimed_collections):
+    """Return only collections belonging to this player."""
+
+    player_collection_ids = {
+        str(card.get("collection_id", ""))
+        for card in ALL_CARDS
+        if str(card.get("id", "")) in owned_ids
+    }
+
+    player_collection_ids.update(claimed_collections)
+
+    return [
+        collection
+        for collection in collections
+        if get_collection_id(collection) in player_collection_ids
+    ]
 
 
 # ── Collection progress ─────────────────────────────────
@@ -128,7 +163,7 @@ def get_progress(collection_id, owned_ids, claimed_collections):
     return ONGOING, owned_count, 6, "Ongoing"
 
 
-# ── Album embed ────────────────────────────────────────
+# ── Album embeds ───────────────────────────────────────
 
 def build_album_embed(user, page, collections, progress_data):
     owned_ids, claimed_collections = progress_data
@@ -142,11 +177,13 @@ def build_album_embed(user, page, collections, progress_data):
     embed = discord.Embed(
         title="📖 YOUR ALBUM",
         description=(
-            "Your collections, gathered beneath\n"
-            "the Cabinet's watchful pages.\n\n"
+            "Your collections, gathered beneath the Cabinet's "
+            "watchful pages, turn them to revive magic˚⊹♡\n\n"
         ),
         color=EMBED_COLOR,
     )
+
+    embed.set_image(url=FIRST_IMAGE)
 
     current_vault = None
 
@@ -157,8 +194,10 @@ def build_album_embed(user, page, collections, progress_data):
 
         if vault != current_vault:
             current_vault = vault
-            vault_name = VAULT_NAMES.get(vault, vault or "OTHER COLLECTIONS")
-            embed.description += f"__**{vault_name}**__\n\n"
+            series_name = VAULT_NAMES.get(
+                vault, vault or "OTHER COLLECTIONS"
+            )
+            embed.description += f"__**{series_name}**__\n"
 
         emoji, count, maximum, status = get_progress(
             collection_id,
@@ -170,9 +209,6 @@ def build_album_embed(user, page, collections, progress_data):
             f"{emoji} **{name}** · ID: `{collection_id}` · "
             f"{count}/{maximum} Cards\n"
         )
-
-    if not page_collections:
-        embed.description += "No collections were found in the collection data."
 
     embed.description += (
         "\n────────────────────────\n"
@@ -186,7 +222,13 @@ def build_album_embed(user, page, collections, progress_data):
     return embed
 
 
-# ── Search modal ──────────────────────────────────────
+def build_album_last_embed():
+    embed = discord.Embed(color=EMBED_COLOR)
+    embed.set_image(url=LAST_IMAGE)
+    return embed
+
+
+# ── Search modal ───────────────────────────────────────
 
 class AlbumSearchModal(discord.ui.Modal, title="Search Your Album"):
     collection_id = discord.ui.TextInput(
@@ -237,12 +279,12 @@ class AlbumSearchModal(discord.ui.Modal, title="Search Your Album"):
         )
 
         await interaction.edit_original_response(
-            embed=embed,
+            embeds=[embed, build_album_last_embed()],
             view=self.album_view,
         )
 
 
-# ── Album buttons ─────────────────────────────────────
+# ── Album buttons ──────────────────────────────────────
 
 class AlbumView(discord.ui.View):
     def __init__(self, user_id, collections):
@@ -297,7 +339,7 @@ class AlbumView(discord.ui.View):
         )
 
         await interaction.edit_original_response(
-            embed=embed,
+            embeds=[embed, build_album_last_embed()],
             view=self,
         )
 
@@ -329,7 +371,7 @@ class AlbumView(discord.ui.View):
         )
 
         await interaction.edit_original_response(
-            embed=embed,
+            embeds=[embed, build_album_last_embed()],
             view=self,
         )
 
@@ -363,16 +405,17 @@ class Album(commands.Cog):
         try:
             collections = await asyncio.to_thread(load_collections)
 
-            if not collections:
-                await interaction.followup.send(
-                    "The Cabinet's collection data could not be found.",
-                    ephemeral=True,
-                )
-                return
-
             progress_data = await asyncio.to_thread(
                 get_player_progress,
                 interaction.user.id,
+            )
+
+            owned_ids, claimed_collections = progress_data
+
+            collections = get_player_collections(
+                collections,
+                owned_ids,
+                claimed_collections,
             )
 
             view = AlbumView(interaction.user.id, collections)
@@ -385,7 +428,7 @@ class Album(commands.Cog):
             )
 
             await interaction.followup.send(
-                embed=embed,
+                embeds=[embed, build_album_last_embed()],
                 view=view,
             )
 
