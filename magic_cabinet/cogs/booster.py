@@ -1,4 +1,3 @@
-
 """Magic Cabinet booster system."""
 
 import asyncio
@@ -72,7 +71,7 @@ BOOSTERS = {
 
 
 def initialize_booster_database():
-    """Create booster tables and indexes in Turso."""
+    """Create booster tables and safely migrate existing tables."""
 
     with get_connection() as connection:
         connection.execute(
@@ -138,6 +137,29 @@ def initialize_booster_database():
                 """
                 ALTER TABLE booster_activation_log
                 ADD COLUMN source TEXT NOT NULL DEFAULT 'daily'
+                """
+            )
+
+        # FIX: Add the missing booster_id column to older databases.
+        if "booster_id" not in log_columns:
+            connection.execute(
+                """
+                ALTER TABLE booster_activation_log
+                ADD COLUMN booster_id TEXT
+                """
+            )
+
+            # Restore booster IDs from the original ticket records.
+            connection.execute(
+                """
+                UPDATE booster_activation_log
+                SET booster_id = (
+                    SELECT booster_tickets.booster_id
+                    FROM booster_tickets
+                    WHERE booster_tickets.ticket_id =
+                          booster_activation_log.ticket_id
+                )
+                WHERE booster_id IS NULL
                 """
             )
 
@@ -354,7 +376,6 @@ def activate_ticket(
     uses = BOOSTERS[booster_id]["uses"]
 
     with get_connection() as connection:
-        # Recheck the ticket and its expiry.
         ticket = connection.execute(
             """
             SELECT received_at
@@ -374,7 +395,6 @@ def activate_ticket(
         if source == "daily" and ticket["received_at"] <= daily_cutoff:
             return None
 
-        # Enforce activation limits using the UTC date.
         count_rows = connection.execute(
             """
             SELECT source, COUNT(*) AS activation_count
