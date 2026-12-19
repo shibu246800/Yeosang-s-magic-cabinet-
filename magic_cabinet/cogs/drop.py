@@ -406,6 +406,43 @@ def consume_moonveil_use(user_id: int, ticket_id: int) -> bool:
     return cursor.rowcount == 1
 
 
+def consume_active_dreamstep_use(user_id: int) -> bool:
+    """
+    Consume one active Dreamstep use when the drop owner first selects a card.
+
+    The use is not consumed when the owner does not make a selection.
+    """
+
+    now = datetime.now(timezone.utc).isoformat()
+
+    with get_connection() as connection:
+        cursor = connection.execute(
+            """
+            UPDATE booster_tickets
+            SET uses_remaining = uses_remaining - 1
+            WHERE ticket_id = (
+                SELECT ticket_id
+                FROM booster_tickets
+                WHERE user_id = ?
+                  AND booster_id = 'dreamstep'
+                  AND activated_at IS NOT NULL
+                  AND expires_at > ?
+                  AND uses_remaining > 0
+                ORDER BY activated_at ASC
+                LIMIT 1
+            )
+              AND user_id = ?
+              AND booster_id = 'dreamstep'
+              AND activated_at IS NOT NULL
+              AND expires_at > ?
+              AND uses_remaining > 0
+            """,
+            (user_id, now, user_id, now),
+        )
+
+    return cursor.rowcount == 1
+
+
 def has_active_glimmerfall(user_id: int) -> bool:
     """Check whether the player has an active Glimmerfall."""
 
@@ -428,7 +465,13 @@ def has_active_glimmerfall(user_id: int) -> bool:
     return row is not None
 
 
-def add_to_bag(user_id: int, card_id: int) -> tuple[int, bool]:
+def add_to_bag(
+    user_id: int,
+    card_id: int,
+    copies: int = 1,
+) -> tuple[int, bool]:
+    """Add one or more copies of a card to the player's Bag."""
+
     with get_connection() as connection:
         row = connection.execute(
             """
@@ -442,13 +485,13 @@ def add_to_bag(user_id: int, card_id: int) -> tuple[int, bool]:
             connection.execute(
                 """
                 INSERT INTO bag (user_id, card_id, quantity)
-                VALUES (?, ?, 1)
+                VALUES (?, ?, ?)
                 """,
-                (user_id, card_id),
+                (user_id, card_id, copies),
             )
-            return 1, True
+            return copies, True
 
-        new_quantity = row["quantity"] + 1
+        new_quantity = row["quantity"] + copies
 
         connection.execute(
             """
@@ -517,10 +560,19 @@ def process_claim_rewards(
     card_id: int,
     rarity_reward: int,
     is_owner: bool,
+    dreamstep: bool = False,
 ) -> tuple[int, bool, int]:
     """Process a card claim and its rewards outside the Discord event loop."""
 
-    quantity, was_new = add_to_bag(user_id, card_id)
+    # Dreamstep gives the drop owner two copies of the selected card.
+    # It does not change the Glimmer reward.
+    copies_to_add = 2 if is_owner and dreamstep else 1
+
+    quantity, was_new = add_to_bag(
+        user_id,
+        card_id,
+        copies=copies_to_add,
+    )
 
     total_reward = rarity_reward
 
@@ -704,6 +756,23 @@ class CardButton(discord.ui.Button):
                 self.claimant = interaction.user
                 view.player_choices[user_id] = self.number
 
+                # Dreamstep is consumed only when the owner actually selects
+                # a card. Changing the selection does not consume another use.
+                if not view.dreamstep_triggered:
+                    try:
+                        dreamstep_consumed = await asyncio.to_thread(
+                            consume_active_dreamstep_use,
+                            user_id,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Could not consume Dreamstep for the drop owner."
+                        )
+                        dreamstep_consumed = False
+
+                    if dreamstep_consumed:
+                        view.dreamstep_triggered = True
+
             self.label = "1" if self.claimant else "0"
             await interaction.edit_original_response(view=view)
 
@@ -721,6 +790,10 @@ class CardDropView(discord.ui.View):
         self.expired = False
         self.message: discord.Message | None = None
         self.claim_lock = asyncio.Lock()
+
+        # True only after the owner successfully selects a card
+        # and an active Dreamstep use is consumed.
+        self.dreamstep_triggered = False
 
         for number, card in enumerate(cards, start=1):
             self.add_item(CardButton(card, number, owner_id, self))
@@ -780,25 +853,46 @@ class CardDropView(discord.ui.View):
                 continue
 
             claimant = item.claimant
+            is_owner = claimant.id == self.owner_id
+
+            # Dreamstep applies only to the owner's final selected card.
+            owner_gets_dreamstep = (
+                is_owner and self.dreamstep_triggered
+            )
 
             quantity, was_new, total_reward = await asyncio.to_thread(
                 process_claim_rewards,
                 claimant.id,
                 card["id"],
                 rarity_reward,
-                claimant.id == self.owner_id,
+                is_owner,
+                owner_gets_dreamstep,
             )
 
-            status = (
-                "You got a new card!"
-                if was_new
-                else (
-                    f"You now have **{quantity}** copies!\n"
-                    "You got a dupie! You can either: `/sell` or `/merge`"
+            if owner_gets_dreamstep:
+                status = (
+                    "💫 **Dreamstep activated!** You received **2 copies** "
+                    "of this card!\n"
+                    f"You now have **{quantity}** copies!"
                 )
-            )
 
-            if claimant.id == self.owner_id:
+                if not was_new:
+                    status += (
+                        "\nYou got a dupie! You can either: "
+                        "`/sell` or `/merge`"
+                    )
+
+            else:
+                status = (
+                    "You got a new card!"
+                    if was_new
+                    else (
+                        f"You now have **{quantity}** copies!\n"
+                        "You got a dupie! You can either: `/sell` or `/merge`"
+                    )
+                )
+
+            if is_owner:
                 normal_reward = rarity_reward + DROP_OWNER_REWARD
 
                 reward_text = (
