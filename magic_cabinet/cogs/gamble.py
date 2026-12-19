@@ -1,12 +1,10 @@
 """Gambler system for Yeosang's Magic Cabinet.
 
-Includes: multi-card sales, protected first copies, channel setup, offers and
-confirmation, Sunflare, global mood, timed special offers, lucky counters,
-collection favourites, trade milestones, jackpot rewards and autonomous
-Gambler announcements.
+Includes multi-card sales, protected first copies, channel setup, offers and
+confirmation, Sunflare, mood, timed specials, lucky counters, favourites,
+trade milestones, jackpots, autonomous announcements, and Gambler stickers.
 
-Install as magic_cabinet/cogs/gamble.py (or alongside the other Cog modules)
-and load with the project's normal extension loader.
+Install as magic_cabinet/cogs/gamble.py and load with the normal extension loader.
 """
 
 from __future__ import annotations
@@ -18,7 +16,6 @@ import random
 import re
 import time
 from collections import Counter
-from datetime import datetime, timezone
 from typing import Any
 
 import discord
@@ -44,22 +41,73 @@ RARITY_EMOTES = {
     "★★★★★": "<:golden_legendary:1552761908652671056>",
 }
 RARITY_MINIMUMS = {"★": 50, "★★": 100, "★★★": 150, "★★★★": 250}
-RARITY_NAMES = {"★": "Normal", "★★": "Rare", "★★★": "Epic", "★★★★": "Limited", "★★★★★": "Legendary"}
+RARITY_NAMES = {
+    "★": "Normal", "★★": "Rare", "★★★": "Epic",
+    "★★★★": "Limited", "★★★★★": "Legendary",
+}
 LEGACY_CARDS = (NORMAL_CARDS, RARE_CARDS, EPIC_CARDS, LIMITED_CARDS)
-VAULT_NAMES = {"BB": "Velvet Moon", "GG": "Roseglass", "BG": "Golden Thread"}
-MAX_CARD_IDS = 20
-OFFER_TIMEOUT = 90
 MOOD_MIN = 0
 MOOD_MAX = 100
+MAX_CARD_IDS = 20
 
-# Special effects are intentionally rare. The guaranteed floor is never reduced.
-SPECIAL_CHANCE = 0.075
+# The 12 official Gambler stickers. Keep these URLs in this file only.
+GAMBLER_STICKERS = {
+    "victory": "https://jrtbbpyrzzhuziklibkh.supabase.co/storage/v1/object/public/Gambler%20stickers/Untitled6_20261219203006.png",
+    "crying": "https://jrtbbpyrzzhuziklibkh.supabase.co/storage/v1/object/public/Gambler%20stickers/Untitled6_20261219203003.png",
+    "affectionate": "https://jrtbbpyrzzhuziklibkh.supabase.co/storage/v1/object/public/Gambler%20stickers/Untitled6_20261219202958.png",
+    "sleeping": "https://jrtbbpyrzzhuziklibkh.supabase.co/storage/v1/object/public/Gambler%20stickers/Untitled6_20261219202955.png",
+    "angry": "https://jrtbbpyrzzhuziklibkh.supabase.co/storage/v1/object/public/Gambler%20stickers/Untitled6_20261219202944.png",
+    "jackpot": "https://jrtbbpyrzzhuziklibkh.supabase.co/storage/v1/object/public/Gambler%20stickers/Untitled6_20261219202942.png",
+    "shocked": "https://jrtbbpyrzzhuziklibkh.supabase.co/storage/v1/object/public/Gambler%20stickers/Untitled6_20261219202939.png",
+    "love": "https://jrtbbpyrzzhuziklibkh.supabase.co/storage/v1/object/public/Gambler%20stickers/Untitled6_20261219202936.png",
+    "gloomy": "https://jrtbbpyrzzhuziklibkh.supabase.co/storage/v1/object/public/Gambler%20stickers/Untitled6_20261219202933.png",
+    "smirk": "https://jrtbbpyrzzhuziklibkh.supabase.co/storage/v1/object/public/Gambler%20stickers/Untitled6_20261219202930.png",
+    "bored": "https://jrtbbpyrzzhuziklibkh.supabase.co/storage/v1/object/public/Gambler%20stickers/Untitled6_20261219202927.png",
+    "excited": "https://jrtbbpyrzzhuziklibkh.supabase.co/storage/v1/object/public/Gambler%20stickers/Untitled6_20261219202512.png",
+}
+
+STICKER_COOLDOWN_SECONDS = 12 * 60
+OFFER_TIMEOUT_SECONDS = 5 * 60
 ANNOUNCEMENT_MIN_SECONDS = 18 * 60
 ANNOUNCEMENT_MAX_SECONDS = 55 * 60
 
 
 def _now() -> int:
     return int(time.time())
+
+
+def _sticker_for(context: str, mood: int = 50) -> str | None:
+    """Choose a sticker that fits the event, with a little randomness."""
+    choices = {
+        "offer": ["smirk", "excited", "shocked", "bored"],
+        "counteroffer": ["smirk", "angry", "shocked"],
+        "accepted": ["victory", "excited", "jackpot"],
+        "rejected": ["crying", "angry", "gloomy"],
+        "jackpot": ["jackpot", "excited", "victory"],
+        "special": ["excited", "smirk", "love"],
+        "announcement": ["smirk", "bored", "sleeping", "excited"],
+        "generous": ["love", "affectionate", "excited"],
+        "low_mood": ["angry", "gloomy", "bored"],
+        "playful": ["affectionate", "love", "smirk"],
+    }
+    if mood < 30 and context in ("announcement", "offer"):
+        key = "low_mood"
+    elif mood >= 90 and context in ("announcement", "offer"):
+        key = "generous"
+    else:
+        key = context
+    pool = choices.get(key, [])
+    if not pool:
+        return None
+    return GAMBLER_STICKERS[random.choice(pool)]
+
+
+def _apply_sticker(embed: discord.Embed, context: str, mood: int = 50) -> discord.Embed:
+    """Attach one contextual sticker to an embed, without affecting its content."""
+    url = _sticker_for(context, mood)
+    if url:
+        embed.set_image(url=url)
+    return embed
 
 
 def _ensure_schema() -> None:
@@ -119,8 +167,7 @@ def _legacy_card_map() -> dict[int, dict[str, Any]]:
                 if rarity not in RARITY_MINIMUMS:
                     continue
                 result[cid] = {
-                    "card_id": cid,
-                    "rarity": rarity,
+                    "card_id": cid, "rarity": rarity,
                     "collection_id": collection_id,
                     "collection_name": collection.get("name", "Unknown Collection"),
                     "name": card.get("name", f"Card {cid}"),
@@ -163,11 +210,17 @@ def _get_cards(card_ids: list[int]) -> dict[int, dict[str, Any]]:
 
 def _get_saved_channels(guild_id: int) -> tuple[list[int], int | None]:
     with get_connection() as db:
-        row = db.execute("SELECT * FROM gamble_channels WHERE guild_id = ?", (guild_id,)).fetchone()
+        row = db.execute(
+            "SELECT * FROM gamble_channels WHERE guild_id = ?", (guild_id,)
+        ).fetchone()
     if not row:
         return [], None
-    channels = [int(row[f"channel{i}_id"]) for i in range(1, 6) if row[f"channel{i}_id"]]
-    return channels, int(row["announcement_channel_id"]) if row["announcement_channel_id"] else None
+    channels = [
+        int(row[f"channel{i}_id"])
+        for i in range(1, 6) if row[f"channel{i}_id"]
+    ]
+    announcement = row["announcement_channel_id"]
+    return channels, int(announcement) if announcement else None
 
 
 def _parse_ids(raw: str) -> Counter[int]:
@@ -183,41 +236,57 @@ def _parse_ids(raw: str) -> Counter[int]:
 
 def _get_mood(guild_id: int) -> int:
     with get_connection() as db:
-        db.execute("INSERT OR IGNORE INTO gambler_state (guild_id, mood, last_mood_update) VALUES (?, 50, ?)", (guild_id, _now()))
-        row = db.execute("SELECT mood, last_mood_update FROM gambler_state WHERE guild_id = ?", (guild_id,)).fetchone()
+        db.execute(
+            "INSERT OR IGNORE INTO gambler_state (guild_id, mood, last_mood_update) VALUES (?, 50, ?)",
+            (guild_id, _now()),
+        )
+        row = db.execute(
+            "SELECT mood, last_mood_update FROM gambler_state WHERE guild_id = ?",
+            (guild_id,),
+        ).fetchone()
         mood = int(row["mood"])
         last = int(row["last_mood_update"] or _now())
-        # A little natural mood drift, applied at most once per elapsed hour.
         hours = max(0, min(24, (_now() - last) // 3600))
         if hours:
             mood = max(15, min(95, mood + random.randint(-2, 1) * hours))
-            db.execute("UPDATE gambler_state SET mood = ?, last_mood_update = ? WHERE guild_id = ?", (mood, _now(), guild_id))
+            db.execute(
+                "UPDATE gambler_state SET mood = ?, last_mood_update = ? WHERE guild_id = ?",
+                (mood, _now(), guild_id),
+            )
         return mood
 
 
 def _change_mood(guild_id: int, amount: int) -> int:
-    mood = _get_mood(guild_id)
-    mood = max(MOOD_MIN, min(MOOD_MAX, mood + amount))
+    mood = max(MOOD_MIN, min(MOOD_MAX, _get_mood(guild_id) + amount))
     with get_connection() as db:
-        db.execute("UPDATE gambler_state SET mood = ?, last_mood_update = ? WHERE guild_id = ?", (mood, _now(), guild_id))
+        db.execute(
+            "UPDATE gambler_state SET mood = ?, last_mood_update = ? WHERE guild_id = ?",
+            (mood, _now(), guild_id),
+        )
     return mood
 
 
 def _get_state(guild_id: int) -> dict[str, Any]:
     with get_connection() as db:
-        db.execute("INSERT OR IGNORE INTO gambler_state (guild_id, mood, last_mood_update) VALUES (?, 50, ?)", (guild_id, _now()))
-        row = db.execute("SELECT * FROM gambler_state WHERE guild_id = ?", (guild_id,)).fetchone()
+        db.execute(
+            "INSERT OR IGNORE INTO gambler_state (guild_id, mood, last_mood_update) VALUES (?, 50, ?)",
+            (guild_id, _now()),
+        )
+        row = db.execute(
+            "SELECT * FROM gambler_state WHERE guild_id = ?", (guild_id,)
+        ).fetchone()
     return dict(row) if row else {"mood": 50}
 
 
 def _set_event(guild_id: int, event_type: str, value: str = "", duration: int = 3600) -> None:
     with get_connection() as db:
-        db.execute("UPDATE gambler_state SET event_type = ?, event_value = ?, event_until = ? WHERE guild_id = ?",
-                   (event_type, value, _now() + duration, guild_id))
+        db.execute(
+            "UPDATE gambler_state SET event_type = ?, event_value = ?, event_until = ? WHERE guild_id = ?",
+            (event_type, value, _now() + duration, guild_id),
+        )
 
 
 def _active_sunflare(user_id: int) -> bool:
-    """Find an active Sunflare ticket. Schema is checked defensively."""
     try:
         with get_connection() as db:
             cols = {r["name"] for r in db.execute("PRAGMA table_info(booster_tickets)").fetchall()}
@@ -235,28 +304,6 @@ def _active_sunflare(user_id: int) -> bool:
         return False
 
 
-def _consume_sunflare(user_id: int) -> bool:
-    """Consume one active Sunflare use on a successful confirmed transaction."""
-    try:
-        with get_connection() as db:
-            cols = {r["name"] for r in db.execute("PRAGMA table_info(booster_tickets)").fetchall()}
-            required = {"ticket_id", "user_id", "booster_id", "expires_at", "activated_at", "uses_remaining"}
-            if not required.issubset(cols):
-                return False
-            row = db.execute("""SELECT ticket_id, uses_remaining FROM booster_tickets
-                WHERE user_id = ? AND LOWER(booster_id) = 'sunflare'
-                AND activated_at IS NOT NULL AND expires_at > ? AND uses_remaining > 0
-                ORDER BY activated_at ASC LIMIT 1""", (user_id, _now())).fetchone()
-            if not row:
-                return False
-            remaining = int(row["uses_remaining"]) - 1
-            db.execute("UPDATE booster_tickets SET uses_remaining = ? WHERE ticket_id = ?", (remaining, row["ticket_id"]))
-            return True
-    except Exception:
-        log.exception("Could not consume Sunflare ticket.")
-        return False
-
-
 def _validate_sale(user_id: int, requested: Counter[int]) -> tuple[list[dict[str, Any]], int]:
     ids = list(requested)
     cards = _get_cards(ids)
@@ -264,7 +311,11 @@ def _validate_sale(user_id: int, requested: Counter[int]) -> tuple[list[dict[str
     if missing:
         raise ValueError("I cannot find these Card IDs: " + ", ".join(map(str, missing)))
     with get_connection() as db:
-        rows = db.execute("SELECT card_id, quantity FROM bag WHERE user_id = ? AND card_id IN (" + ",".join("?" for _ in ids) + ")", (user_id, *ids)).fetchall()
+        rows = db.execute(
+            "SELECT card_id, quantity FROM bag WHERE user_id = ? AND card_id IN (" +
+            ",".join("?" for _ in ids) + ")",
+            (user_id, *ids),
+        ).fetchall()
     quantities = {int(r["card_id"]): int(r["quantity"]) for r in rows}
     sale_lines = []
     base_total = 0
@@ -275,10 +326,11 @@ def _validate_sale(user_id: int, requested: Counter[int]) -> tuple[list[dict[str
             raise ValueError(f"Card `{cid}` is Legendary. The Gambler never buys Legendary cards.")
         if rarity not in RARITY_MINIMUMS:
             raise ValueError(f"Card `{cid}` has an unsupported rarity and cannot be sold.")
-        # quantity=1 is the Album's protected first copy. Bag contains only extras.
         sellable = max(0, quantities.get(cid, 0) - 1)
         if count > sellable:
-            raise ValueError(f"Card `{cid}`: you requested {count}, but only {sellable} duplicate(s) are available in your Bag.")
+            raise ValueError(
+                f"Card `{cid}`: you requested {count}, but only {sellable} duplicate(s) are available in your Bag."
+            )
         unit = RARITY_MINIMUMS[rarity]
         line = dict(card)
         line.update(count=count, unit_price=unit, line_total=unit * count)
@@ -288,20 +340,21 @@ def _validate_sale(user_id: int, requested: Counter[int]) -> tuple[list[dict[str
 
 
 def _choose_special(guild_id: int, lines: list[dict[str, Any]], base: int) -> dict[str, Any]:
-    """Select at most one main rare special; floors are never reduced."""
     mood = _get_mood(guild_id)
     state = _get_state(guild_id)
     now = _now()
     active = state.get("event_type") if int(state.get("event_until") or 0) > now else None
     rarity_counts = Counter(line["rarity"] for line in lines)
-    collection_counts = Counter(line["collection_id"] for line in lines)
     selected: dict[str, Any] = {"name": "Standard offer", "bonus": 0, "kind": "none"}
 
     if active == "collector_obsession":
         target = state.get("event_value")
         bonus = sum(line["unit_price"] * line["count"] for line in lines if line["rarity"] == target)
         if bonus:
-            selected = {"name": "Collector's Obsession", "bonus": bonus, "kind": "collector", "detail": f"{target} cards pay double"}
+            selected = {
+                "name": "Collector's Obsession", "bonus": bonus,
+                "kind": "collector", "detail": f"{target} cards pay double",
+            }
     elif active == "golden_hour":
         selected = {"name": "Golden Hour", "bonus": max(50, int(base * 0.25)), "kind": "golden"}
     elif active == "lucky_counters":
@@ -323,56 +376,81 @@ def _choose_special(guild_id: int, lines: list[dict[str, Any]], base: int) -> di
             selected = {"name": "Gambler's Favourite", "bonus": 100 * favourite_count, "kind": "favourite"}
     if selected["kind"] == "none" and random.random() < 0.008:
         selected = {"name": "Jackpot!", "bonus": random.choice([300, 500, 750]), "kind": "jackpot"}
-
     return selected
 
 
 def _get_player_stats(guild_id: int, user_id: int) -> dict[str, int]:
     with get_connection() as db:
-        db.execute("INSERT OR IGNORE INTO gambler_player_stats (guild_id, user_id) VALUES (?, ?)", (guild_id, user_id))
-        row = db.execute("SELECT * FROM gambler_player_stats WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)).fetchone()
+        db.execute(
+            "INSERT OR IGNORE INTO gambler_player_stats (guild_id, user_id) VALUES (?, ?)",
+            (guild_id, user_id),
+        )
+        row = db.execute(
+            "SELECT * FROM gambler_player_stats WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        ).fetchone()
     return {k: int(row[k] or 0) for k in ("successful_sales", "last_sale_at", "streak")}
 
 
-def _apply_sale(guild_id: int, user_id: int, lines: list[dict[str, Any]], base: int,
-                bonus: int, special_name: str, use_sunflare: bool) -> tuple[int, bool, int]:
-    """Apply bag deductions and wallet credit in one database context."""
-    ids = [line["card_id"] for line in lines]
+def _credit_glimmers(user_id: int, amount: int) -> None:
+    with get_connection() as db:
+        db.execute("""INSERT INTO balances (user_id, glimmers) VALUES (?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET glimmers = balances.glimmers + excluded.glimmers""",
+            (user_id, amount))
+
+
+def _apply_sale(
+    guild_id: int, user_id: int, lines: list[dict[str, Any]], base: int,
+    bonus: int, special_name: str, use_sunflare: bool,
+) -> tuple[int, bool, int]:
     requested = {line["card_id"]: line["count"] for line in lines}
     with get_connection() as db:
+        # Revalidate all quantities immediately before modifying the Bag.
         for cid, count in requested.items():
-            row = db.execute("SELECT quantity FROM bag WHERE user_id = ? AND card_id = ?", (user_id, cid)).fetchone()
+            row = db.execute(
+                "SELECT quantity FROM bag WHERE user_id = ? AND card_id = ?",
+                (user_id, cid),
+            ).fetchone()
             quantity = int(row["quantity"]) if row else 0
             if quantity - 1 < count:
-                raise ValueError(f"Your Bag changed before confirmation. Card `{cid}` no longer has enough duplicates.")
-        # Re-check the card table's rarity at confirmation to prevent stale offers.
+                raise ValueError(
+                    f"Your Bag changed before confirmation. Card `{cid}` no longer has enough duplicates."
+                )
         for line in lines:
             row = db.execute("SELECT rarity FROM cards WHERE card_id = ?", (line["card_id"],)).fetchone()
             if row and row["rarity"] == "★★★★★":
                 raise ValueError("A Legendary card cannot be sold.")
+
         for cid, count in requested.items():
-            db.execute("UPDATE bag SET quantity = quantity - ? WHERE user_id = ? AND card_id = ?", (count, user_id, cid))
-        # Never delete the protected Album copy.
+            db.execute(
+                "UPDATE bag SET quantity = quantity - ? WHERE user_id = ? AND card_id = ?",
+                (count, user_id, cid),
+            )
+
         raw_total = base + bonus
         sunflare_used = False
         if use_sunflare:
-            # Consume the ticket in the same transaction as the sale and payout.
             try:
                 cols = {r["name"] for r in db.execute("PRAGMA table_info(booster_tickets)").fetchall()}
                 required = {"ticket_id", "user_id", "booster_id", "expires_at", "activated_at", "uses_remaining"}
                 if required.issubset(cols):
-                    ticket = db.execute("""SELECT ticket_id, uses_remaining FROM booster_tickets
+                    ticket = db.execute("""SELECT ticket_id FROM booster_tickets
                         WHERE user_id = ? AND LOWER(booster_id) = 'sunflare'
                         AND activated_at IS NOT NULL AND expires_at > ? AND uses_remaining > 0
                         ORDER BY activated_at ASC LIMIT 1""", (user_id, _now())).fetchone()
                     if ticket:
-                        db.execute("UPDATE booster_tickets SET uses_remaining = uses_remaining - 1 WHERE ticket_id = ?", (ticket["ticket_id"],))
+                        db.execute(
+                            "UPDATE booster_tickets SET uses_remaining = uses_remaining - 1 WHERE ticket_id = ?",
+                            (ticket["ticket_id"],),
+                        )
                         raw_total *= 2
                         sunflare_used = True
             except Exception:
                 log.exception("Sunflare could not be consumed; paying the normal offer.")
+
         db.execute("""INSERT INTO balances (user_id, glimmers) VALUES (?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET glimmers = balances.glimmers + excluded.glimmers""", (user_id, raw_total))
+            ON CONFLICT(user_id) DO UPDATE SET glimmers = balances.glimmers + excluded.glimmers""",
+            (user_id, raw_total))
         db.execute("""INSERT INTO gambler_sale_log
             (guild_id, user_id, card_ids, base_amount, bonus_amount, paid_amount, special_name, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -383,15 +461,19 @@ def _apply_sale(guild_id: int, user_id: int, lines: list[dict[str, Any]], base: 
             ON CONFLICT(guild_id, user_id) DO UPDATE SET
               successful_sales = gambler_player_stats.successful_sales + 1,
               streak = gambler_player_stats.streak + 1,
-              last_sale_at = excluded.last_sale_at""", (guild_id, user_id, _now()))
+              last_sale_at = excluded.last_sale_at""",
+            (guild_id, user_id, _now()))
     return raw_total, sunflare_used, raw_total - base
 
 
 class SaleView(discord.ui.View):
-    def __init__(self, cog: "Gambler", guild_id: int, user_id: int,
-                 lines: list[dict[str, Any]], base: int, special: dict[str, Any],
-                 sunflare_available: bool, counteroffer: bool = False):
-        super().__init__(timeout=OFFER_TIMEOUT)
+    def __init__(
+        self, cog: "Gambler", guild_id: int, user_id: int,
+        lines: list[dict[str, Any]], base: int, special: dict[str, Any],
+        sunflare_available: bool,
+    ):
+        # Longer confirmation window prevents a player losing the buttons too quickly.
+        super().__init__(timeout=OFFER_TIMEOUT_SECONDS)
         self.cog = cog
         self.guild_id = guild_id
         self.user_id = user_id
@@ -399,8 +481,8 @@ class SaleView(discord.ui.View):
         self.base = base
         self.special = special
         self.sunflare_available = sunflare_available
-        self.counteroffer = counteroffer
         self.finished = False
+        self.message: discord.WebhookMessage | None = None
         self.bonus = int(special.get("bonus", 0))
         self.special_name = str(special.get("name", "Standard offer"))
         self.offer_embed = self._make_embed()
@@ -427,33 +509,43 @@ class SaleView(discord.ui.View):
                 + (f"\n**With Sunflare:** {(self.base + self.bonus) * 2:,} {GLIMMER}" if self.sunflare_available else "")
                 + f"\n\n-# Gambler's mood: **{mood}%**"
                 + "\n-# Legendary cards are never accepted. Your Album copy is protected."
-            ), color=COLOR)
-        embed.set_footer(text="This offer expires in 90 seconds.")
+            ),
+            color=COLOR,
+        )
+        embed.set_footer(text=f"This offer expires in {OFFER_TIMEOUT_SECONDS // 60} minutes.")
+        _apply_sticker(embed, "counteroffer" if self.special.get("kind") == "counter" else "offer", mood)
         return embed
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.user_id:
-            await interaction.response.send_message("This offer belongs to another player.", ephemeral=True)
+            await interaction.response.send_message(
+                "This offer belongs to another player.", ephemeral=True
+            )
             return False
         if self.finished:
-            await interaction.response.send_message("This offer has already been settled.", ephemeral=True)
+            await interaction.response.send_message(
+                "This offer has already been settled.", ephemeral=True
+            )
             return False
         return True
 
     @discord.ui.button(label="Accept offer", style=discord.ButtonStyle.success, emoji="🤝")
     async def accept(self, interaction: discord.Interaction, button: discord.ui.Button):
+        # Acknowledge the component interaction immediately; DB work follows.
         await interaction.response.defer()
         self.finished = True
+        for child in self.children:
+            child.disabled = True
         try:
-            # The ticket is checked and consumed atomically with the card sale.
             total, sunflare, _ = await asyncio.to_thread(
                 _apply_sale, self.guild_id, self.user_id, self.lines, self.base,
-                self.bonus, self.special_name, self.sunflare_available)
-            await asyncio.to_thread(_change_mood, self.guild_id, random.randint(1, 4))
+                self.bonus, self.special_name, self.sunflare_available,
+            )
+            mood = await asyncio.to_thread(_change_mood, self.guild_id, random.randint(1, 4))
             stats = await asyncio.to_thread(_get_player_stats, self.guild_id, self.user_id)
             milestone = stats["successful_sales"] in (10, 20, 50, 100, 200)
             description = (
-                f"*The Gambler sweeps the cards into his coat.*\n\n"
+                "*The Gambler sweeps the cards into his coat.*\n\n"
                 f"**Deal completed!** You received **{total:,} {GLIMMER}**.\n"
                 f"Cards sold: **{sum(x['count'] for x in self.lines)}**\n"
                 f"Your successful trades: **{stats['successful_sales']}**"
@@ -464,41 +556,58 @@ class SaleView(discord.ui.View):
                 milestone_bonus = {10: 250, 20: 500, 50: 1500, 100: 4000, 200: 10000}[stats["successful_sales"]]
                 await asyncio.to_thread(_credit_glimmers, self.user_id, milestone_bonus)
                 total += milestone_bonus
-                description += f"\n🏆 **Streak milestone!** The Gambler tosses you another **{milestone_bonus:,} {GLIMMER}**."
-            if self.special_name == "Jackpot!":
-                description += "\n🎰 **JACKPOT!** The Gambler's vault has opened for you!"
+                description += f"\n🏆 **Trade milestone!** The Gambler tosses you another **{milestone_bonus:,} {GLIMMER}**."
+            context = "jackpot" if self.special_name == "Jackpot!" else (
+                "special" if self.special_name != "Standard offer" else "accepted"
+            )
             embed = discord.Embed(title="🎩 A Deal Is a Deal", description=description, color=COLOR)
+            _apply_sticker(embed, context, mood)
             await interaction.edit_original_response(embed=embed, view=None)
             await self.cog.announce_if_special(self.guild_id, self.special_name, interaction.user, total)
         except Exception as exc:
             log.exception("Gamble confirmation failed")
-            await interaction.edit_original_response(
-                embed=discord.Embed(description=f"The deal could not be completed: {exc}", color=COLOR), view=None)
+            error_embed = discord.Embed(
+                description=f"The deal could not be completed: {exc}", color=COLOR
+            )
+            _apply_sticker(error_embed, "rejected", _get_mood(self.guild_id))
+            await interaction.edit_original_response(embed=error_embed, view=None)
 
     @discord.ui.button(label="Reject", style=discord.ButtonStyle.danger, emoji="✖️")
     async def reject(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.finished = True
-        await interaction.response.edit_message(
-            embed=discord.Embed(description="*The Gambler snatches his offer back.*\n\n**Deal cancelled.** Your cards and Glimmers remain untouched.", color=COLOR),
-            view=None)
+        for child in self.children:
+            child.disabled = True
+        mood = await asyncio.to_thread(_get_mood, self.guild_id)
+        embed = discord.Embed(
+            description="*The Gambler snatches his offer back.*\n\n"
+                        "**Deal cancelled.** Your cards and Glimmers remain untouched.",
+            color=COLOR,
+        )
+        _apply_sticker(embed, "rejected", mood)
+        await interaction.response.edit_message(embed=embed, view=None)
 
     async def on_timeout(self):
-        if not self.finished:
-            self.finished = True
-            for child in self.children:
-                child.disabled = True
-
-
-def _credit_glimmers(user_id: int, amount: int) -> None:
-    with get_connection() as db:
-        db.execute("""INSERT INTO balances (user_id, glimmers) VALUES (?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET glimmers = balances.glimmers + excluded.glimmers""", (user_id, amount))
+        if self.finished:
+            return
+        self.finished = True
+        for child in self.children:
+            child.disabled = True
+        if self.message:
+            try:
+                embed = discord.Embed(
+                    description="*The Gambler folds his arms and walks away.*\n\n"
+                                "This offer expired. Your cards and Glimmers were not changed.",
+                    color=COLOR,
+                )
+                _apply_sticker(embed, "bored", _get_mood(self.guild_id))
+                await self.message.edit(embed=embed, view=None)
+            except (discord.NotFound, discord.HTTPException):
+                pass
 
 
 class Gambler(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self._ready_once = False
 
     async def cog_load(self):
         await asyncio.to_thread(_ensure_schema)
@@ -513,84 +622,124 @@ class Gambler(commands.Cog):
     @app_commands.default_permissions(administrator=True)
     @app_commands.describe(
         channel1="Required: first channel where /gamble is allowed",
-        announcement_channel="Required: Gambler's private announcement stage",
+        announcement_channel="Required: Gambler's separate announcement channel",
         channel2="Optional second gambling channel", channel3="Optional third gambling channel",
-        channel4="Optional fourth gambling channel", channel5="Optional fifth gambling channel")
-    async def gamble_setup(self, interaction: discord.Interaction,
-        channel1: discord.TextChannel, announcement_channel: discord.TextChannel,
-        channel2: discord.TextChannel | None = None, channel3: discord.TextChannel | None = None,
-        channel4: discord.TextChannel | None = None, channel5: discord.TextChannel | None = None):
+        channel4="Optional fourth gambling channel", channel5="Optional fifth gambling channel",
+    )
+    async def gamble_setup(
+        self, interaction: discord.Interaction,
+        channel1: discord.TextChannel,
+        announcement_channel: discord.TextChannel,
+        channel2: discord.TextChannel | None = None,
+        channel3: discord.TextChannel | None = None,
+        channel4: discord.TextChannel | None = None,
+        channel5: discord.TextChannel | None = None,
+    ):
         if not interaction.user.guild_permissions.administrator:
-            await interaction.response.send_message("Administrator permission is required.", ephemeral=True)
+            await interaction.response.send_message(
+                "Administrator permission is required.", ephemeral=True
+            )
             return
-        channels = [channel1, channel2, channel3, channel4, channel5]
-        selected = [c for c in channels if c is not None]
+        selected = [c for c in (channel1, channel2, channel3, channel4, channel5) if c is not None]
         if len({c.id for c in selected}) != len(selected):
-            await interaction.response.send_message("Please choose each gambling channel only once.", ephemeral=True)
+            await interaction.response.send_message(
+                "Please choose each gambling channel only once.", ephemeral=True
+            )
             return
         if announcement_channel.id in {c.id for c in selected}:
-            await interaction.response.send_message("Keep the announcement channel separate from the five gambling channels.", ephemeral=True)
+            await interaction.response.send_message(
+                "Keep the announcement channel separate from the gambling channels.", ephemeral=True
+            )
             return
-        with get_connection() as db:
-            db.execute("""INSERT INTO gamble_channels
-                (guild_id, channel1_id, channel2_id, channel3_id, channel4_id, channel5_id, announcement_channel_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(guild_id) DO UPDATE SET
-                channel1_id=excluded.channel1_id, channel2_id=excluded.channel2_id,
-                channel3_id=excluded.channel3_id, channel4_id=excluded.channel4_id,
-                channel5_id=excluded.channel5_id, announcement_channel_id=excluded.announcement_channel_id""",
-                (interaction.guild_id, channel1.id, channel2.id if channel2 else None,
-                 channel3.id if channel3 else None, channel4.id if channel4 else None,
-                 channel5.id if channel5 else None, announcement_channel.id))
+        await asyncio.to_thread(_save_gamble_channels, interaction.guild_id, selected, announcement_channel)
         await interaction.response.send_message(
-            embed=discord.Embed(title="🎩 Gambler's Den Configured",
-                description=("**Allowed /gamble channels:**\n" + "\n".join(c.mention for c in selected)
-                    + f"\n\n**Gambler's announcement channel:** {announcement_channel.mention}\n\n"
-                    "He may speak here whenever he pleases."), color=COLOR), ephemeral=True)
+            embed=discord.Embed(
+                title="🎩 Gambler's Den Configured",
+                description="**Allowed /gamble channels:**\n"
+                            + "\n".join(c.mention for c in selected)
+                            + f"\n\n**Announcement channel:** {announcement_channel.mention}\n\n"
+                              "He may speak here whenever he pleases.",
+                color=COLOR,
+            ),
+            ephemeral=True,
+        )
 
     @app_commands.command(name="gamble", description="Sell duplicate cards to the Gambler.")
     @app_commands.guild_only()
     @app_commands.describe(card_id="One or more Card IDs, separated by commas. Example: 101, 102, 103")
     async def gamble(self, interaction: discord.Interaction, card_id: str):
-        await interaction.response.defer(ephemeral=True)
+        # Defer immediately so Discord does not expire the slash-command interaction
+        # while database lookups and offer construction are running.
+        await interaction.response.defer(ephemeral=True, thinking=True)
         if interaction.guild_id is None:
             await interaction.followup.send("Use this command inside a server.", ephemeral=True)
             return
         try:
-            allowed, announcement = await asyncio.to_thread(_get_saved_channels, interaction.guild_id)
+            allowed, _ = await asyncio.to_thread(_get_saved_channels, interaction.guild_id)
             if not allowed:
-                await interaction.followup.send("The Gambler's Den has not been configured. Ask an administrator to use `/gamble_setup`.", ephemeral=True)
+                await interaction.followup.send(
+                    "The Gambler's Den has not been configured. Ask an administrator to use `/gamble_setup`.",
+                    ephemeral=True,
+                )
                 return
             if interaction.channel_id not in allowed:
                 mentions = " • ".join(f"<#{cid}>" for cid in allowed)
-                await interaction.followup.send(f"The Gambler only deals in his selected rooms.\n\n{mentions}", ephemeral=True)
+                await interaction.followup.send(
+                    f"The Gambler only deals in his selected rooms.\n\n{mentions}",
+                    ephemeral=True,
+                )
                 return
+
             requested = _parse_ids(card_id)
             lines, base = await asyncio.to_thread(_validate_sale, interaction.user.id, requested)
             special = await asyncio.to_thread(_choose_special, interaction.guild_id, lines, base)
-            # Greedy Negotiator is rare, theatrical, and still cannot breach the floor.
-            counteroffer = random.random() < 0.01
-            if counteroffer:
-                special = {"name": "Greedy Negotiator's Counteroffer", "bonus": max(0, int(base * 0.05)), "kind": "counter"}
+            # Greedy counteroffers are rare. They never lower the guaranteed card value.
+            if random.random() < 0.01:
+                special = {
+                    "name": "Greedy Negotiator's Counteroffer",
+                    "bonus": max(0, int(base * 0.05)),
+                    "kind": "counter",
+                }
             sunflare = await asyncio.to_thread(_active_sunflare, interaction.user.id)
-            view = SaleView(self, interaction.guild_id, interaction.user.id, lines, base, special, sunflare, counteroffer)
-            if counteroffer:
-                view.offer_embed.description = "*The Gambler narrows his eyes.*\n\n\"Hmph. I was going to offer less. But these cards caught my eye. Take this counteroffer—or walk away.\"\n\n" + (view.offer_embed.description or "")
-            await interaction.followup.send(embed=view.offer_embed, view=view, ephemeral=True)
+            view = SaleView(
+                self, interaction.guild_id, interaction.user.id,
+                lines, base, special, sunflare,
+            )
+            message = await interaction.followup.send(
+                embed=view.offer_embed, view=view, ephemeral=True, wait=True
+            )
+            view.message = message
         except ValueError as exc:
-            await interaction.followup.send(embed=discord.Embed(description=f"🎩 {exc}", color=COLOR), ephemeral=True)
+            error_embed = discord.Embed(description=f"🎩 {exc}", color=COLOR)
+            _apply_sticker(error_embed, "rejected", 50)
+            await interaction.followup.send(embed=error_embed, ephemeral=True)
         except Exception:
             log.exception("/gamble failed")
-            await interaction.followup.send("The Gambler is having trouble checking his ledger. Please try again later.", ephemeral=True)
+            await interaction.followup.send(
+                "The Gambler is having trouble checking his ledger. Please try again later.",
+                ephemeral=True,
+            )
 
-    async def announce_if_special(self, guild_id: int, special_name: str, user: discord.abc.User, amount: int):
+    async def announce_if_special(
+        self, guild_id: int, special_name: str, user: discord.abc.User, amount: int
+    ):
         if special_name == "Standard offer":
             return
         try:
             _, channel_id = await asyncio.to_thread(_get_saved_channels, guild_id)
             channel = self.bot.get_channel(channel_id) if channel_id else None
             if channel:
-                await channel.send(f"🎩 **The Gambler:** {user.mention} and I have concluded a rather interesting deal. **{special_name}!** {amount:,} {GLIMMER} changed hands. Don't look so jealous.")
+                embed = discord.Embed(
+                    description=(
+                        f"🎩 **The Gambler:** {user.mention} and I have concluded a rather "
+                        f"interesting deal. **{special_name}!** {amount:,} {GLIMMER} changed hands. "
+                        "Don't look so jealous."
+                    ),
+                    color=COLOR,
+                )
+                mood = await asyncio.to_thread(_get_mood, guild_id)
+                _apply_sticker(embed, "jackpot" if "Jackpot" in special_name else "special", mood)
+                await channel.send(embed=embed)
         except Exception:
             log.exception("Gambler special announcement failed")
 
@@ -598,30 +747,59 @@ class Gambler(commands.Cog):
         state = await asyncio.to_thread(_get_state, guild.id)
         if int(state.get("event_until") or 0) > _now():
             return
-        # Only one active public event at a time; events remain uncommon.
         if random.random() > 0.005:
             return
-        kind = random.choice(["collector_obsession", "golden_hour", "lucky_counters", "favourite_collection"])
+        kind = random.choice([
+            "collector_obsession", "golden_hour", "lucky_counters", "favourite_collection"
+        ])
         if kind == "collector_obsession":
             rarity = random.choice(list(RARITY_MINIMUMS))
             await asyncio.to_thread(_set_event, guild.id, kind, rarity, 2 * 3600)
-            await channel.send(f"🎩 **COLLECTOR'S OBSESSION — 2 HOURS!**\n\nThe Gambler has developed an unhealthy interest in {RARITY_NAMES[rarity]} cards. Bring them to him. Their offers are doubled for a limited time.\n\n*" + random.choice(["I simply must have them.", "Don't make me ask twice.", "Bring me the pretty ones."]) + "*")
+            text = (
+                f"**COLLECTOR'S OBSESSION — 2 HOURS!**\n\n"
+                f"The Gambler has developed an unhealthy interest in {RARITY_NAMES[rarity]} cards. "
+                "Bring them to him. Their offers are doubled for a limited time."
+            )
         elif kind == "golden_hour":
             await asyncio.to_thread(_set_event, guild.id, kind, "", 3600)
-            await channel.send("🌟 **GOLDEN HOUR — 1 HOUR!**\n\nThe Gambler is feeling unusually extravagant. Every accepted deal receives a limited-time bonus. Don't waste his good mood.")
+            text = (
+                "**GOLDEN HOUR — 1 HOUR!**\n\nThe Gambler is feeling unusually extravagant. "
+                "Every accepted deal receives a limited-time bonus."
+            )
         elif kind == "lucky_counters":
             cards = await asyncio.to_thread(_random_lucky_cards)
-            if cards:
-                await asyncio.to_thread(_set_event, guild.id, "lucky_counters", "", 2 * 3600)
-                with get_connection() as db:
-                    db.execute("UPDATE gambler_state SET lucky_card_ids = ?, lucky_until = ? WHERE guild_id = ?", (json.dumps(cards), _now() + 2 * 3600, guild.id))
-                await channel.send("🎲 **LUCKY COUNTERS — 2 HOURS!**\n\nFive Card IDs have caught my eye. Bring them to me before I change my mind:\n**" + " • ".join(f"`{c}`" for c in cards) + "**\n\n*Bring your sacks over here.*")
+            if not cards:
+                return
+            await asyncio.to_thread(_set_event, guild.id, "lucky_counters", "", 2 * 3600)
+            with get_connection() as db:
+                db.execute(
+                    "UPDATE gambler_state SET lucky_card_ids = ?, lucky_until = ? WHERE guild_id = ?",
+                    (json.dumps(cards), _now() + 2 * 3600, guild.id),
+                )
+            text = (
+                "**LUCKY COUNTERS — 2 HOURS!**\n\nFive Card IDs have caught my eye. "
+                "Bring them to me before I change my mind:\n**"
+                + " • ".join(f"`{c}`" for c in cards)
+                + "**\n\n*Bring your sacks over here.*"
+            )
         else:
             favourite = await asyncio.to_thread(_random_favourite_collection)
-            if favourite:
-                with get_connection() as db:
-                    db.execute("UPDATE gambler_state SET favourite_collection_id = ? WHERE guild_id = ?", (favourite["collection_id"], guild.id))
-                await channel.send(f"🎩 **THE GAMBLER'S FAVOURITE — 6 HOURS!**\n\nI have taken a liking to **{favourite['name']}**. Cards from this collection will earn an extra offer. Don't tell the others.")
+            if not favourite:
+                return
+            with get_connection() as db:
+                db.execute(
+                    "UPDATE gambler_state SET favourite_collection_id = ? WHERE guild_id = ?",
+                    (favourite["collection_id"], guild.id),
+                )
+            text = (
+                f"**THE GAMBLER'S FAVOURITE — 6 HOURS!**\n\n"
+                f"I have taken a liking to **{favourite['name']}**. "
+                "Cards from this collection may earn an extra offer."
+            )
+        embed = discord.Embed(description=f"🎩 **The Gambler:** {text}", color=COLOR)
+        mood = await asyncio.to_thread(_get_mood, guild.id)
+        _apply_sticker(embed, "special", mood)
+        await channel.send(embed=embed)
 
     @tasks.loop(seconds=600)
     async def gambler_voice(self):
@@ -637,13 +815,21 @@ class Gambler(commands.Cog):
                 await self._start_random_event(guild, channel)
                 state = await asyncio.to_thread(_get_state, guild.id)
                 last = int(state.get("last_announcement") or 0)
-                if _now() - last < random.randint(ANNOUNCEMENT_MIN_SECONDS, ANNOUNCEMENT_MAX_SECONDS):
+                if _now() - last < random.randint(
+                    ANNOUNCEMENT_MIN_SECONDS, ANNOUNCEMENT_MAX_SECONDS
+                ):
                     continue
                 mood = await asyncio.to_thread(_get_mood, guild.id)
-                line = _pick_voice_line(mood)
-                await channel.send(line)
+                embed = discord.Embed(description=_pick_voice_line(mood), color=COLOR)
+                # Not every spontaneous message needs a sticker.
+                if random.random() < 0.72:
+                    _apply_sticker(embed, "announcement", mood)
+                await channel.send(embed=embed)
                 with get_connection() as db:
-                    db.execute("UPDATE gambler_state SET last_announcement = ? WHERE guild_id = ?", (_now(), guild.id))
+                    db.execute(
+                        "UPDATE gambler_state SET last_announcement = ? WHERE guild_id = ?",
+                        (_now(), guild.id),
+                    )
             except Exception:
                 log.exception("Autonomous Gambler message failed for guild %s", guild.id)
 
@@ -652,9 +838,27 @@ class Gambler(commands.Cog):
         await self.bot.wait_until_ready()
 
 
+def _save_gamble_channels(
+    guild_id: int, selected: list[discord.TextChannel],
+    announcement_channel: discord.TextChannel,
+) -> None:
+    ids = [channel.id for channel in selected] + [None] * (5 - len(selected))
+    with get_connection() as db:
+        db.execute("""INSERT INTO gamble_channels
+            (guild_id, channel1_id, channel2_id, channel3_id, channel4_id, channel5_id, announcement_channel_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+            channel1_id=excluded.channel1_id, channel2_id=excluded.channel2_id,
+            channel3_id=excluded.channel3_id, channel4_id=excluded.channel4_id,
+            channel5_id=excluded.channel5_id, announcement_channel_id=excluded.announcement_channel_id""",
+            (guild_id, *ids, announcement_channel.id))
+
+
 def _random_favourite_collection() -> dict[str, str] | None:
     with get_connection() as db:
-        row = db.execute("SELECT collection_id, name FROM collections ORDER BY RANDOM() LIMIT 1").fetchone()
+        row = db.execute(
+            "SELECT collection_id, name FROM collections ORDER BY RANDOM() LIMIT 1"
+        ).fetchone()
     if row:
         return {"collection_id": str(row["collection_id"]), "name": str(row["name"])}
     if COLLECTIONS:
@@ -665,13 +869,15 @@ def _random_favourite_collection() -> dict[str, str] | None:
 
 def _random_lucky_cards() -> list[int]:
     with get_connection() as db:
-        rows = db.execute("SELECT card_id FROM cards WHERE rarity IN (?, ?, ?, ?) ORDER BY RANDOM() LIMIT 5",
-                          tuple(RARITY_MINIMUMS)).fetchall()
+        rows = db.execute(
+            "SELECT card_id FROM cards WHERE rarity IN (?, ?, ?, ?) ORDER BY RANDOM() LIMIT 5",
+            tuple(RARITY_MINIMUMS),
+        ).fetchall()
     ids = [int(r["card_id"]) for r in rows]
     if len(ids) < 5:
-        remaining = [cid for cid, card in LEGACY_CARD_MAP.items() if cid not in ids]
+        remaining = [cid for cid in LEGACY_CARD_MAP if cid not in ids]
         random.shuffle(remaining)
-        ids.extend(remaining[:5-len(ids)])
+        ids.extend(remaining[:5 - len(ids)])
     return ids[:5]
 
 
@@ -689,11 +895,19 @@ def _pick_voice_line(mood: int) -> str:
         "🎩 *The Gambler:* I am watching the market. The market is making poor decisions.",
     ]
     if mood >= 60:
-        lines += ["🎩 *The Gambler:* Hm. I am in a generous mood. Do not make me regret it.", "🎩 *The Gambler:* Perhaps today I shall surprise someone with a rather lovely offer."]
+        lines.extend([
+            "🎩 *The Gambler:* Hm. I am in a generous mood. Do not make me regret it.",
+            "🎩 *The Gambler:* Perhaps today I shall surprise someone with a rather lovely offer.",
+        ])
     if mood > 90:
-        lines += ["🎩 *The Gambler:* I feel positively magnificent. Someone may even find a little mystery in my envelope."]
+        lines.append(
+            "🎩 *The Gambler:* I feel positively magnificent. Someone may even find a little mystery in my envelope."
+        )
     if mood < 30:
-        lines += ["🎩 *The Gambler:* Do not test my patience today. I am in no mood for foolish offers.", "🎩 *The Gambler:* I woke up irritated. Fortunately, your duplicates may improve my evening."]
+        lines.extend([
+            "🎩 *The Gambler:* Do not test my patience today. I am in no mood for foolish offers.",
+            "🎩 *The Gambler:* I woke up irritated. Fortunately, your duplicates may improve my evening.",
+        ])
     return random.choice(lines)
 
 
