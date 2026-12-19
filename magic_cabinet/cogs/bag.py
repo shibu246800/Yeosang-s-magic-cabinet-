@@ -18,16 +18,10 @@ EMBED_COLOR = discord.Color.from_str("#4E0017")
 CARDS_PER_PAGE = 12
 
 HEADER_URL = (
-    "https://raw.githubusercontent.com/"
-    "shibu246800/Yeosang-s-magic-cabinet-/"
-    "main/magic_cabinet/cogs/profile/"
-    "Untitled13_20261003171807.jpg"
+    "https://raw.githubusercontent.com/shibu246800/Yeosang-s-magic-cabinet-/refs/heads/main/magic_cabinet/cogs/profile/file_00000000caa48211872d4e797972c0e0.png"
 )
 DIVIDER_URL = (
-    "https://raw.githubusercontent.com/"
-    "shibu246800/Yeosang-s-magic-cabinet-/"
-    "main/magic_cabinet/cogs/profile/"
-    "Untitled14_20261003173415.jpg"
+    "https://raw.githubusercontent.com/shibu246800/Yeosang-s-magic-cabinet-/refs/heads/main/magic_cabinet/cogs/profile/Untitled4_20261219174501.png"
 )
 
 ALL_CARDS = (
