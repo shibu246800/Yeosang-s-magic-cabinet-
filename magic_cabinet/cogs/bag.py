@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+from datetime import datetime, timezone
 
 import discord
 from discord import app_commands
@@ -23,6 +24,10 @@ HEADER_URL = (
 DIVIDER_URL = (
     "https://raw.githubusercontent.com/shibu246800/Yeosang-s-magic-cabinet-/refs/heads/main/magic_cabinet/cogs/profile/Untitled4_20261219174501.png"
 )
+
+GLIMMER_EMOTE = "<:glimmer:1554842064464773172>"
+STARBOX_COST = 1000
+STARBOX_COPIES = 4
 
 ALL_CARDS = (
     NORMAL_CARDS
@@ -174,6 +179,204 @@ def search_bag_cards(
         card for card in cards
         if card["collection_id"].upper() == query
     ]
+
+
+def process_starbox_exchange(
+    user_id: int,
+    card_id: int,
+) -> str:
+    """
+    Exchange an active Starbox for four copies of a card.
+
+    Returns:
+        success
+        invalid_card
+        no_starbox
+        insufficient_glimmers
+    """
+    card_data = get_all_card_data()
+
+    if card_id not in card_data:
+        return "invalid_card"
+
+    now = datetime.now(timezone.utc).isoformat()
+
+    with get_connection() as connection:
+        # Find an active Starbox with an unused exchange.
+        ticket = connection.execute(
+            """
+            SELECT ticket_id
+            FROM booster_tickets
+            WHERE user_id = ?
+              AND booster_id = 'starbox'
+              AND activated_at IS NOT NULL
+              AND expires_at > ?
+              AND uses_remaining > 0
+            ORDER BY activated_at ASC
+            LIMIT 1
+            """,
+            (user_id, now),
+        ).fetchone()
+
+        if ticket is None:
+            return "no_starbox"
+
+        # Check and deduct the exchange fee.
+        balance_update = connection.execute(
+            """
+            UPDATE balances
+            SET glimmers = glimmers - ?
+            WHERE user_id = ?
+              AND glimmers >= ?
+            """,
+            (STARBOX_COST, user_id, STARBOX_COST),
+        )
+
+        if balance_update.rowcount != 1:
+            return "insufficient_glimmers"
+
+        # Consume the Starbox use.
+        booster_update = connection.execute(
+            """
+            UPDATE booster_tickets
+            SET uses_remaining = uses_remaining - 1
+            WHERE ticket_id = ?
+              AND user_id = ?
+              AND booster_id = 'starbox'
+              AND uses_remaining > 0
+              AND expires_at > ?
+            """,
+            (ticket["ticket_id"], user_id, now),
+        )
+
+        if booster_update.rowcount != 1:
+            raise RuntimeError("Starbox was no longer available.")
+
+        # Add four copies without overwriting existing quantities.
+        existing = connection.execute(
+            """
+            SELECT quantity
+            FROM bag
+            WHERE user_id = ?
+              AND card_id = ?
+            """,
+            (user_id, card_id),
+        ).fetchone()
+
+        if existing is None:
+            connection.execute(
+                """
+                INSERT INTO bag (user_id, card_id, quantity)
+                VALUES (?, ?, ?)
+                """,
+                (user_id, card_id, STARBOX_COPIES),
+            )
+        else:
+            connection.execute(
+                """
+                UPDATE bag
+                SET quantity = quantity + ?
+                WHERE user_id = ?
+                  AND card_id = ?
+                """,
+                (STARBOX_COPIES, user_id, card_id),
+            )
+
+    return "success"
+
+
+class StarboxExchangeModal(discord.ui.Modal):
+    """Card ID entry for Starbox."""
+
+    def __init__(self, user_id: int):
+        super().__init__(title="Starbox Exchange")
+
+        self.user_id = user_id
+
+        self.card_id_input = discord.ui.TextInput(
+            label="Card ID",
+            placeholder="Enter the Card ID you want",
+            required=True,
+            max_length=10,
+        )
+
+        self.add_item(self.card_id_input)
+
+    async def on_submit(
+        self,
+        interaction: discord.Interaction,
+    ) -> None:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "✦ This Starbox belongs to another player.",
+                ephemeral=True,
+            )
+            return
+
+        value = self.card_id_input.value.strip()
+
+        if not value.isdigit():
+            await interaction.response.send_message(
+                "✦ Please enter a valid numerical Card ID.",
+                ephemeral=True,
+            )
+            return
+
+        card_id = int(value)
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        try:
+            result = await asyncio.to_thread(
+                process_starbox_exchange,
+                self.user_id,
+                card_id,
+            )
+
+        except Exception as error:
+            print(f"[STARBOX EXCHANGE] Turso error: {error}")
+
+            await interaction.followup.send(
+                "✦ The Cabinet couldn't complete your exchange. "
+                "Please try again.",
+                ephemeral=True,
+            )
+            return
+
+        if result == "invalid_card":
+            message = "✦ That Card ID does not exist."
+
+        elif result == "no_starbox":
+            message = (
+                "✦ You don't have an active Starbox with an "
+                "unused exchange."
+            )
+
+        elif result == "insufficient_glimmers":
+            message = (
+                f"✦ You need **{STARBOX_COST:,}** "
+                f"{GLIMMER_EMOTE} to use Starbox."
+            )
+
+        else:
+            card = get_all_card_data()[card_id]
+
+            message = (
+                "✦ **Starbox Exchange Successful!**\n\n"
+                f"**Card:** `{card_id}`\n"
+                f"**Collection:** `{card['collection_id']}`\n"
+                f"**Copies received:** **{STARBOX_COPIES}**\n"
+                f"**Cost:** **{STARBOX_COST:,}** {GLIMMER_EMOTE}\n\n"
+                "Your new copies have been added to your Bag."
+            )
+
+        await interaction.followup.send(
+            embed=discord.Embed(
+                description=message,
+                color=EMBED_COLOR,
+            ),
+            ephemeral=True,
+        )
 
 
 class BagView(discord.ui.View):
@@ -552,12 +755,34 @@ class Bag(commands.Cog):
 
             view.message = await interaction.original_response()
 
-        except Exception:
+        except Exception as error:
+            print(f"[BAG] Error: {error}")
+
             await interaction.followup.send(
                 "✦ The Cabinet could not load your Bag. Please try again.",
                 ephemeral=True,
             )
 
 
+class Starbox(commands.GroupCog, name="starbox"):
+    """Starbox exchange command."""
+
+    def __init__(self, bot: commands.Bot):
+        self.bot = bot
+
+    @app_commands.command(
+        name="exchange",
+        description="Exchange an active Starbox for four card copies.",
+    )
+    async def exchange(
+        self,
+        interaction: discord.Interaction,
+    ) -> None:
+        await interaction.response.send_modal(
+            StarboxExchangeModal(interaction.user.id)
+        )
+
+
 async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(Bag(bot))
+    await bot.add_cog(Starbox(bot))
