@@ -22,45 +22,52 @@ HEADER_URL = (
 )
 
 BOOSTER_DURATION = timedelta(hours=24)
+DAILY_TICKET_LIFETIME = timedelta(hours=24)
 MAX_DAILY_ACTIVATIONS = 2
 
 
 BOOSTERS = {
     "sunflare": {
-    "name": "Sunflare",
-    "emote": "<:sunflare:1556516883707068446>",
-    "description": "Successful Gambling gives 2× Glimmers.",
-    "price": 30000,
-    "uses": None,
-},
-"moonveil": {
-    "name": "Moonveil",
-    "emote": "<:moonveil:1556516914539532288>",
-    "description": "Next drops cannot give cards you already own.",
-    "price": 40000,
-    "uses": 10,
-},
-"starbox": {
-    "name": "Starbox",
-    "emote": "<:starbox:1556516943232499782>",
-    "description": "Choose a Card ID and receive 4 copies for 1,000 Glimmers.",
-    "price": 50000,
-    "uses": 1,
-},
-"glimmerfall": {
-    "name": "Glimmerfall",
-    "emote": "<:glimmerfall:1556516968306053230>",
-    "description": "Successful card claims give 2× normal /drop Glimmer rewards.",
-    "price": 10000,
-    "uses": None,
-},
-"dreamstep": {
-    "name": "Dreamstep",
-    "emote": "<:dreamstep:1556516993803354195>",
-    "description": "Your next successful drop gives 1 extra card.",
-    "price": 10000,
-    "uses": 1,
-},
+        "name": "Sunflare",
+        "emote": "<:sunflare:1556516883707068446>",
+        "description": "Successful Gambling gives 2× Glimmers.",
+        "price": 30000,
+        "uses": None,
+    },
+    "moonveil": {
+        "name": "Moonveil",
+        "emote": "<:moonveil:1556516914539532288>",
+        "description": "Next drops cannot give cards you already own.",
+        "price": 40000,
+        "uses": 10,
+    },
+    "starbox": {
+        "name": "Starbox",
+        "emote": "<:starbox:1556516943232499782>",
+        "description": (
+            "Choose a Card ID and receive 4 copies "
+            "for 1,000 Glimmers."
+        ),
+        "price": 50000,
+        "uses": 1,
+    },
+    "glimmerfall": {
+        "name": "Glimmerfall",
+        "emote": "<:glimmerfall:1556516968306053230>",
+        "description": (
+            "Successful card claims give 2× normal "
+            "/drop Glimmer rewards."
+        ),
+        "price": 10000,
+        "uses": None,
+    },
+    "dreamstep": {
+        "name": "Dreamstep",
+        "emote": "<:dreamstep:1556516993803354195>",
+        "description": "Your next successful drop gives 1 extra card.",
+        "price": 10000,
+        "uses": 1,
+    },
 }
 
 
@@ -194,17 +201,16 @@ def purchase_booster(
             )
             VALUES (?, ?, ?, 'shop')
             """,
-            (
-                user_id,
-                booster_id,
-                now.isoformat(),
-            ),
+            (user_id, booster_id, now.isoformat()),
         )
 
     return True
 
 
 def get_available_tickets(user_id: int):
+    now = datetime.now(timezone.utc)
+    daily_cutoff = (now - DAILY_TICKET_LIFETIME).isoformat()
+
     with get_connection() as connection:
         rows = connection.execute(
             """
@@ -212,17 +218,17 @@ def get_available_tickets(user_id: int):
             FROM booster_tickets
             WHERE user_id = ?
               AND activated_at IS NULL
+              AND (
+                    source != 'daily'
+                    OR received_at > ?
+              )
             ORDER BY ticket_id ASC
             """,
-            (user_id,),
+            (user_id, daily_cutoff),
         ).fetchall()
 
     return [
-        (
-            row["ticket_id"],
-            row["booster_id"],
-            row["source"],
-        )
+        (row["ticket_id"], row["booster_id"], row["source"])
         for row in rows
     ]
 
@@ -261,8 +267,6 @@ def get_active_boosters(user_id: int):
 
 
 def get_daily_source_activation_counts(user_id: int) -> dict:
-    """Get daily and shop activation counts in one query."""
-
     today = datetime.now(timezone.utc).date().isoformat()
 
     with get_connection() as connection:
@@ -277,10 +281,7 @@ def get_daily_source_activation_counts(user_id: int) -> dict:
             (user_id, today),
         ).fetchall()
 
-    counts = {
-        "daily": 0,
-        "shop": 0,
-    }
+    counts = {"daily": 0, "shop": 0}
 
     for row in rows:
         if row["source"] in counts:
@@ -290,9 +291,9 @@ def get_daily_source_activation_counts(user_id: int) -> dict:
 
 
 def get_activation_data(user_id: int):
-    """Retrieve available tickets and activation counts together."""
-
     today = datetime.now(timezone.utc).date().isoformat()
+    now = datetime.now(timezone.utc)
+    daily_cutoff = (now - DAILY_TICKET_LIFETIME).isoformat()
 
     with get_connection() as connection:
         count_rows = connection.execute(
@@ -312,26 +313,23 @@ def get_activation_data(user_id: int):
             FROM booster_tickets
             WHERE user_id = ?
               AND activated_at IS NULL
+              AND (
+                    source != 'daily'
+                    OR received_at > ?
+              )
             ORDER BY ticket_id ASC
             """,
-            (user_id,),
+            (user_id, daily_cutoff),
         ).fetchall()
 
-    counts = {
-        "daily": 0,
-        "shop": 0,
-    }
+    counts = {"daily": 0, "shop": 0}
 
     for row in count_rows:
         if row["source"] in counts:
             counts[row["source"]] = row["activation_count"]
 
     tickets = [
-        (
-            row["ticket_id"],
-            row["booster_id"],
-            row["source"],
-        )
+        (row["ticket_id"], row["booster_id"], row["source"])
         for row in ticket_rows
     ]
 
@@ -344,11 +342,67 @@ def activate_ticket(
     booster_id: str,
     source: str,
 ):
+    """Activate a ticket while enforcing daily limits."""
+
+    if booster_id not in BOOSTERS:
+        return None
+
     now = datetime.now(timezone.utc)
     expires_at = now + BOOSTER_DURATION
+    today = now.date().isoformat()
+    daily_cutoff = (now - DAILY_TICKET_LIFETIME).isoformat()
     uses = BOOSTERS[booster_id]["uses"]
 
     with get_connection() as connection:
+        # Recheck the ticket and its expiry.
+        ticket = connection.execute(
+            """
+            SELECT received_at
+            FROM booster_tickets
+            WHERE ticket_id = ?
+              AND user_id = ?
+              AND booster_id = ?
+              AND source = ?
+              AND activated_at IS NULL
+            """,
+            (ticket_id, user_id, booster_id, source),
+        ).fetchone()
+
+        if ticket is None:
+            return None
+
+        if source == "daily" and ticket["received_at"] <= daily_cutoff:
+            return None
+
+        # Enforce activation limits using the UTC date.
+        count_rows = connection.execute(
+            """
+            SELECT source, COUNT(*) AS activation_count
+            FROM booster_activation_log
+            WHERE user_id = ?
+              AND substr(activated_at, 1, 10) = ?
+            GROUP BY source
+            """,
+            (user_id, today),
+        ).fetchall()
+
+        counts = {"daily": 0, "shop": 0}
+
+        for row in count_rows:
+            if row["source"] in counts:
+                counts[row["source"]] = row["activation_count"]
+
+        total_count = counts["daily"] + counts["shop"]
+
+        if total_count >= MAX_DAILY_ACTIVATIONS:
+            return None
+
+        if source == "daily" and counts["daily"] >= 1:
+            return None
+
+        if source == "shop" and counts["shop"] >= 2:
+            return None
+
         cursor = connection.execute(
             """
             UPDATE booster_tickets
@@ -452,36 +506,32 @@ class ConfirmPurchaseView(discord.ui.View):
             return
 
         if not success:
-            embed = discord.Embed(
-                description=(
-                    f"{booster['emote']} **Not enough Glimmers**\n\n"
-                    f"You need **{booster['price']:,}** "
-                    f"{GLIMMER_EMOTE}."
-                ),
-                color=EMBED_COLOR,
-            )
-
             await interaction.edit_original_response(
-                embed=embed,
+                embed=discord.Embed(
+                    description=(
+                        f"{booster['emote']} **Not enough Glimmers**\n\n"
+                        f"You need **{booster['price']:,}** "
+                        f"{GLIMMER_EMOTE}."
+                    ),
+                    color=EMBED_COLOR,
+                ),
                 view=None,
             )
             return
 
-        embed = discord.Embed(
-            description=(
-                f"{booster['emote']} **{booster['name']}**\n\n"
-                f"Your {booster['emote']} **{booster['name']}** "
-                "has been successfully bought.\n\n"
-                "✦ This booster is valid for **24 hours** "
-                "once activated.\n\n"
-                "✦ Bought boosters can be stacked.\n\n"
-                "To activate the booster, use `/activate boost`."
-            ),
-            color=EMBED_COLOR,
-        )
-
         await interaction.edit_original_response(
-            embed=embed,
+            embed=discord.Embed(
+                description=(
+                    f"{booster['emote']} **{booster['name']}**\n\n"
+                    f"Your {booster['emote']} **{booster['name']}** "
+                    "has been successfully bought.\n\n"
+                    "✦ This booster is valid for **24 hours** "
+                    "once activated.\n\n"
+                    "✦ Bought tickets do not expire before activation.\n\n"
+                    "To activate it, use `/activate boost`."
+                ),
+                color=EMBED_COLOR,
+            ),
             view=None,
         )
 
@@ -516,7 +566,7 @@ class ShopButton(discord.ui.Button):
                 f"{GLIMMER_EMOTE} **Price:** "
                 f"**{booster['price']:,}**\n\n"
                 "✦ Valid for **24 hours** once activated.\n"
-                "✦ Bought boosters can be stacked.\n\n"
+                "✦ Bought tickets do not expire before activation.\n\n"
                 "Are you sure you want to purchase "
                 "this Booster Ticket?"
             ),
@@ -583,11 +633,15 @@ class ActivateView(discord.ui.View):
                         user_id,
                     )
 
-                    source_count = counts.get(source, 0)
+                    total_count = counts["daily"] + counts["shop"]
+                    source_limit = 1 if source == "daily" else 2
 
-                    if source_limit = 1 if source == "daily" else 2
-
-                        if source_count >= source_limit:
+                    if total_count >= MAX_DAILY_ACTIVATIONS:
+                        message = (
+                            "✦ You have already activated "
+                            "**2 boosters today**."
+                        )
+                    elif counts[source] >= source_limit:
                         if source == "daily":
                             message = (
                                 "✦ You have already activated "
@@ -596,32 +650,15 @@ class ActivateView(discord.ui.View):
                         else:
                             message = (
                                 "✦ You have already activated "
-                                "a bought Booster today."
+                                "2 bought Boosters today."
                             )
+                    else:
+                        message = None
 
+                    if message:
                         await interaction.edit_original_response(
                             embed=discord.Embed(
                                 description=message,
-                                color=EMBED_COLOR,
-                            ),
-                            view=None,
-                        )
-                        return
-
-                    total_count = (
-                        counts["daily"] + counts["shop"]
-                    )
-
-                    if total_count >= MAX_DAILY_ACTIVATIONS:
-                        await interaction.edit_original_response(
-                            embed=discord.Embed(
-                                description=(
-                                    "✦ **Daily Booster Limit Reached**\n\n"
-                                    "You can activate a maximum of "
-                                    "**2 boosters per day**.\n\n"
-                                    "✦ One daily Booster\n"
-                                    "✦ One bought Booster"
-                                ),
                                 color=EMBED_COLOR,
                             ),
                             view=None,
@@ -640,8 +677,8 @@ class ActivateView(discord.ui.View):
                         await interaction.edit_original_response(
                             embed=discord.Embed(
                                 description=(
-                                    "✦ This Booster Ticket is no longer "
-                                    "available for activation."
+                                    "✦ This Booster Ticket has expired, "
+                                    "or is no longer available for activation."
                                 ),
                                 color=EMBED_COLOR,
                             ),
@@ -658,7 +695,6 @@ class ActivateView(discord.ui.View):
                                 f"**{booster['name']} ACTIVATED**\n\n"
                                 f"{booster['description']}\n\n"
                                 "✦ Active for **24 hours**.\n"
-                                "✦ Bought boosters can stack.\n\n"
                                 f"✦ Activations today: "
                                 f"**{total_count + 1}/2**"
                             ),
@@ -698,11 +734,12 @@ class Booster(commands.GroupCog, name="booster"):
         description = (
             "✦ ───── ⋆⋅☆⋅⋆ ───── ✦\n\n"
             "**Booster Tickets**\n\n"
-            "-# ✧ Each booster is valid for 24 hours "
-            "once activated.\n"
-            "-# ✧ You can activate **2 boosters per day**.\n"
-            "-# ✧ One daily Booster + one bought Booster.\n"
-            "-# ✧ Bought boosters can be stacked.\n"
+            "-# ✧ Each activated booster lasts 24 hours.\n"
+            "-# ✧ You can activate **2 boosters per UTC day**.\n"
+            "-# ✧ Maximum **1 daily** Booster activation.\n"
+            "-# ✧ Maximum **2 shop** Booster activations.\n"
+            "-# ✧ Daily tickets expire 24 hours after `/daily`.\n"
+            "-# ✧ Shop tickets do not expire before activation.\n"
             "-# ✧ Buying a ticket does not activate it.\n\n"
         )
 
@@ -760,9 +797,7 @@ class Activate(commands.GroupCog, name="activate"):
             )
             return
 
-        daily_count = counts["daily"]
-        shop_count = counts["shop"]
-        total_count = daily_count + shop_count
+        total_count = counts["daily"] + counts["shop"]
 
         if total_count >= MAX_DAILY_ACTIVATIONS:
             await interaction.followup.send(
@@ -772,8 +807,8 @@ class Activate(commands.GroupCog, name="activate"):
                         "**Daily Booster Limit Reached**\n\n"
                         "You have already activated "
                         "**2 boosters today**.\n\n"
-                        "✦ One daily Booster\n"
-                        "✦ One bought Booster\n\n"
+                        "✦ Maximum 1 daily Booster\n"
+                        "✦ Maximum 2 shop Boosters\n\n"
                         "✦ ───── ⋆⋅☆⋅⋆ ───── ✦"
                     ),
                     color=EMBED_COLOR,
@@ -788,7 +823,7 @@ class Activate(commands.GroupCog, name="activate"):
                     description=(
                         "✦ ───── ⋆⋅☆⋅⋆ ───── ✦\n\n"
                         f"{GLIMMER_EMOTE} **No Booster Tickets**\n\n"
-                        "You don't have a Booster Ticket waiting.\n\n"
+                        "You don't have a valid Booster Ticket waiting.\n\n"
                         "✧ Use `/daily` to receive one.\n"
                         "✧ Or visit `/booster shop` to buy one.\n\n"
                         "✦ ───── ⋆⋅☆⋅⋆ ───── ✦"
@@ -802,9 +837,9 @@ class Activate(commands.GroupCog, name="activate"):
         available_buttons = []
 
         for ticket_id, booster_id, source in tickets:
-            source_count = counts.get(source, 0)
+            source_limit = 1 if source == "daily" else 2
 
-            if source_count >= 1:
+            if counts.get(source, 0) >= source_limit:
                 continue
 
             if booster_id not in BOOSTERS:
@@ -820,8 +855,8 @@ class Activate(commands.GroupCog, name="activate"):
                     description=(
                         "✦ ───── ⋆⋅☆⋅⋆ ───── ✦\n\n"
                         "**No Booster Available**\n\n"
-                        "You have already used the available "
-                        "daily/shop Booster activation for today.\n\n"
+                        "You have reached the activation limit "
+                        "for the Booster Tickets available today.\n\n"
                         "✦ ───── ⋆⋅☆⋅⋆ ───── ✦"
                     ),
                     color=EMBED_COLOR,
@@ -837,7 +872,7 @@ class Activate(commands.GroupCog, name="activate"):
                     "**Choose a Booster**\n\n"
                     "Select the Booster Ticket you want to activate.\n\n"
                     "✦ Active for **24 hours**.\n"
-                    "✦ Bought boosters can be stacked.\n\n"
+                    "✦ Maximum 2 activations per UTC day.\n\n"
                     f"✦ Activations today: **{total_count}/2**\n\n"
                     "✦ ───── ⋆⋅☆⋅⋆ ───── ✦"
                 ),
