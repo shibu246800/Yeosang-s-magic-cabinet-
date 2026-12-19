@@ -45,7 +45,7 @@ BOOSTERS = [
     {
         "id": "sunflare",
         "name": "Sunflare",
-        "description": "Selling eligible cards gives 2× Glimmers.",
+        "description": "Successful Gambling gives 2× Glimmers.",
     },
     {
         "id": "moonveil",
@@ -57,7 +57,7 @@ BOOSTERS = [
         "name": "Starbox",
         "description": (
             "Choose a Card ID and receive 4 copies "
-            "for a small Glimmer fee."
+            "for 1,000 Glimmers."
         ),
     },
     {
@@ -289,6 +289,8 @@ def save_booster_ticket(
     booster_id: str,
     received_at: datetime,
 ):
+    """Save a daily ticket with its 24-hour expiry reference."""
+
     with get_connection() as connection:
         connection.execute(
             """
@@ -326,6 +328,7 @@ def process_daily_rewards(
         DAILY_GLIMMERS,
     )
 
+    # The ticket's 24-hour lifetime starts at this claim time.
     save_booster_ticket(
         user_id,
         booster_id,
@@ -373,7 +376,6 @@ class Daily(commands.Cog):
     ):
         user_id = interaction.user.id
 
-        # Acknowledge Discord immediately.
         await interaction.response.defer(thinking=True)
 
         try:
@@ -501,7 +503,8 @@ class Daily(commands.Cog):
                 f"✦ **{booster['name']}**\n"
                 f"-# {booster['description']}\n"
                 "-# ✧ Ticket received. It is not active yet.\n"
-                "-# ✦ Use `/activate boost` whenever you wish.\n\n"
+                "-# ✦ Use `/activate boost` to activate it.\n"
+                "-# ✦ This daily ticket expires 24 hours after claiming `/daily`.\n\n"
                 "╰─ ⋆⋅☆⋅☆⋅⋆ ─╯\n\n"
                 f"{GLIMMER_EMOTE} **Glimmers**\n"
                 f"✦ +**{DAILY_GLIMMERS:,}** {GLIMMER_EMOTE}\n\n"
