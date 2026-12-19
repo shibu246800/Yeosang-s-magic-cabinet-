@@ -29,6 +29,7 @@ DROP_DURATION = 20
 
 OWNER_EMOTE = "<:owner_bag:1552939106731032646>"
 GLIMMER_EMOTE = "<:glimmer:1554842064464773172>"
+MOONVEIL_EMOTE = "<:moonveil:1556516914539532288>"
 
 CABINET_COLOR = discord.Color.from_str("#4E0017")
 DROP_OWNER_REWARD = 30
@@ -229,10 +230,17 @@ def load_drop_pool(selected_vaults: list[str]) -> list[dict]:
 def choose_drop_cards(
     selected_vaults: list[str],
     count: int = DROP_CARD_COUNT,
+    excluded_card_ids: set[int] | None = None,
 ) -> list[dict]:
-    """Choose cards using weighted rarity chances without duplicate cards."""
+    """Choose weighted-rarity cards without duplicates or excluded IDs."""
 
     available_cards = load_drop_pool(selected_vaults)
+
+    if excluded_card_ids:
+        available_cards = [
+            card for card in available_cards
+            if int(card["id"]) not in excluded_card_ids
+        ]
 
     if len(available_cards) < count:
         raise RuntimeError(
@@ -336,7 +344,7 @@ def get_bag_quantity(user_id: int, card_id: int) -> int:
 
 
 def get_owned_card_ids(user_id: int) -> set[int]:
-    """Fetch all card IDs already held by a player."""
+    """Fetch every card ID already held by a player."""
 
     with get_connection() as connection:
         rows = connection.execute(
@@ -349,6 +357,53 @@ def get_owned_card_ids(user_id: int) -> set[int]:
         ).fetchall()
 
     return {int(row["card_id"]) for row in rows}
+
+
+def get_active_moonveil_ticket(user_id: int) -> int | None:
+    """Return the active Moonveil ticket with an unused charge."""
+
+    now = datetime.now(timezone.utc).isoformat()
+
+    with get_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT ticket_id
+            FROM booster_tickets
+            WHERE user_id = ?
+              AND booster_id = 'moonveil'
+              AND activated_at IS NOT NULL
+              AND expires_at > ?
+              AND uses_remaining > 0
+            ORDER BY activated_at ASC
+            LIMIT 1
+            """,
+            (user_id, now),
+        ).fetchone()
+
+    return int(row["ticket_id"]) if row else None
+
+
+def consume_moonveil_use(user_id: int, ticket_id: int) -> bool:
+    """Consume one Moonveil use after the drop has been created."""
+
+    now = datetime.now(timezone.utc).isoformat()
+
+    with get_connection() as connection:
+        cursor = connection.execute(
+            """
+            UPDATE booster_tickets
+            SET uses_remaining = uses_remaining - 1
+            WHERE ticket_id = ?
+              AND user_id = ?
+              AND booster_id = 'moonveil'
+              AND activated_at IS NOT NULL
+              AND expires_at > ?
+              AND uses_remaining > 0
+            """,
+            (ticket_id, user_id, now),
+        )
+
+    return cursor.rowcount == 1
 
 
 def has_active_glimmerfall(user_id: int) -> bool:
@@ -892,12 +947,26 @@ class Drop(commands.Cog):
                 )
                 return
 
-            cards = await asyncio.to_thread(
-                choose_drop_cards, selected_vaults
+            # Check whether the drop owner has an active Moonveil.
+            moonveil_ticket_id = await asyncio.to_thread(
+                get_active_moonveil_ticket,
+                interaction.user.id,
             )
 
+            # Load all owned cards before selecting the drop.
             owner_card_ids = await asyncio.to_thread(
-                get_owned_card_ids, interaction.user.id
+                get_owned_card_ids,
+                interaction.user.id,
+            )
+
+            # Moonveil excludes every card already owned by the drop owner.
+            excluded_ids = owner_card_ids if moonveil_ticket_id else None
+
+            cards = await asyncio.to_thread(
+                choose_drop_cards,
+                selected_vaults,
+                DROP_CARD_COUNT,
+                excluded_ids,
             )
 
             card_information = "\n\n".join(
@@ -908,17 +977,26 @@ class Drop(commands.Cog):
             card_strip = await create_card_strip(cards)
             file = discord.File(card_strip, filename="cabinet_drop.png")
 
+            description = (
+                "╭─ ⋆⋅☆⋅⋆ ─╮\n"
+                "**This drop is active for 20 seconds.**\n"
+                "Unlimited players may participate, but the "
+                "drop owner's authority stays put.\n"
+                "╰─ ⋆⋅☆⋅⋆ ─╯\n\n"
+                "-# ✦ Select a card before the 20 seconds end.\n"
+                f"-# {OWNER_EMOTE} = already exist in the drop owner's Bag\n\n"
+            )
+
+            if moonveil_ticket_id:
+                description += (
+                    f"{MOONVEIL_EMOTE} **Moonveil Active**\n"
+                    "-# All three cards are new to the drop owner.\n\n"
+                )
+
+            description += card_information
+
             embed = discord.Embed(
-                description=(
-                    "╭─ ⋆⋅☆⋅⋆ ─╮\n"
-                    "**This drop is active for 20 seconds.**\n"
-                    "Unlimited players may participate, but the "
-                    "drop owner's authority stays put.\n"
-                    "╰─ ⋆⋅☆⋅⋆ ─╯\n\n"
-                    "-# ✦ Select a card before the 20 seconds end.\n"
-                    f"-# {OWNER_EMOTE} = already exist in the drop owner's Bag\n\n"
-                    f"{card_information}"
-                ),
+                description=description,
                 color=CABINET_COLOR,
             )
 
@@ -936,6 +1014,45 @@ class Drop(commands.Cog):
 
             view.message = message
 
+            # Consume Moonveil only after the drop message exists.
+            if moonveil_ticket_id:
+                try:
+                    consumed = await asyncio.to_thread(
+                        consume_moonveil_use,
+                        interaction.user.id,
+                        moonveil_ticket_id,
+                    )
+
+                except Exception:
+                    logger.exception(
+                        "Could not consume Moonveil after creating the drop."
+                    )
+                    consumed = False
+
+                if not consumed:
+                    # Do not leave a free Moonveil drop active.
+                    view.stop()
+
+                    try:
+                        await message.delete()
+                    except discord.HTTPException:
+                        logger.exception(
+                            "Could not delete a drop after Moonveil consumption failed."
+                        )
+
+                    await interaction.followup.send(
+                        embed=discord.Embed(
+                            description=(
+                                f"{MOONVEIL_EMOTE} Moonveil could not be "
+                                "consumed. Your drop was cancelled. "
+                                "Please try again."
+                            ),
+                            color=CABINET_COLOR,
+                        ),
+                        ephemeral=True,
+                    )
+                    return
+
         except RuntimeError as error:
             logger.warning("Drop could not be created: %s", error)
 
@@ -943,7 +1060,9 @@ class Drop(commands.Cog):
                 embed=discord.Embed(
                     description=(
                         "The Cabinet doesn't have enough eligible cards "
-                        "in your selected Vaults to create this drop yet."
+                        "in your selected Vaults to create this drop.\n\n"
+                        "If Moonveil is active, it may be because you "
+                        "already own too many cards."
                     ),
                     color=CABINET_COLOR,
                 ),
