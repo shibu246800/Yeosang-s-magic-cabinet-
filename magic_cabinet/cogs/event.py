@@ -37,49 +37,47 @@ def parse_db_time(value):
     if not value:
         return None
 
-    return datetime.fromisoformat(
-        value.replace("Z", "+00:00")
-    )
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+
+    return parsed.astimezone(timezone.utc)
 
 
 def format_datetime(value):
-    if not value:
-        return "Not set"
-
     parsed = parse_db_time(value)
+
+    if parsed is None:
+        return "Not set"
 
     return parsed.strftime("%d %b %Y, %H:%M UTC")
 
 
 def make_event_id(name):
-    slug = re.sub(
-        r"[^a-z0-9]+",
-        "_",
-        name.lower()
-    ).strip("_")
-
+    slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
     return f"{slug[:35]}_{uuid4().hex[:6]}"
 
 
 def event_end(event):
     start = parse_db_time(event["start_at"])
+    duration = event["duration_seconds"]
 
-    if start is None or event["duration_seconds"] is None:
+    if start is None or duration is None:
         return None
 
-    return start + timedelta(
-        seconds=int(event["duration_seconds"])
-    )
+    return start + timedelta(seconds=int(duration))
 
 
 def event_is_expired(event):
     end = event_end(event)
-
     return end is not None and utc_now() >= end
 
 
 # =========================================================
 # DATABASE HELPERS
+# All functions in this section are synchronous.
+# Call them through asyncio.to_thread() from Discord callbacks.
 # =========================================================
 
 def get_event(event_id):
@@ -110,14 +108,11 @@ def get_event_collections(event_id):
                 c.name,
                 ecr.drop_rate
             FROM event_collections ec
-
             JOIN collections c
                 ON c.collection_id = ec.collection_id
-
             LEFT JOIN event_collection_rates ecr
                 ON ecr.event_id = ec.event_id
                AND ecr.collection_id = ec.collection_id
-
             WHERE ec.event_id = ?
             ORDER BY c.name
             """,
@@ -158,15 +153,11 @@ def get_active_rate(exclude_event_id=None):
             SELECT
                 e.event_id,
                 COALESCE(SUM(r.drop_rate), 0) AS total
-
             FROM events e
-
             LEFT JOIN event_collection_rates r
                 ON r.event_id = e.event_id
-
             WHERE e.status = 'active'
               AND e.manual_disabled = 0
-
             GROUP BY e.event_id
             """
         ).fetchall()
@@ -182,11 +173,7 @@ def create_event_record(name, mode, start_at, duration_days):
     event_id = make_event_id(name)
     now = to_db_time(utc_now())
 
-    start_value = (
-        to_db_time(start_at)
-        if start_at is not None
-        else None
-    )
+    start_value = to_db_time(start_at) if start_at else None
 
     with get_connection() as db:
         db.execute(
@@ -204,9 +191,7 @@ def create_event_record(name, mode, start_at, duration_days):
                 created_at,
                 updated_at
             )
-            VALUES (
-                ?, ?, 'draft', ?, ?, ?, 0, 0, 0, ?, ?
-            )
+            VALUES (?, ?, 'draft', ?, ?, ?, 0, 0, 0, ?, ?)
             """,
             (
                 event_id,
@@ -235,7 +220,6 @@ def approve_event(event_id):
             )
 
         status = "scheduled"
-
     else:
         status = "approved"
 
@@ -266,34 +250,23 @@ def activate_event(event_id):
 
     if event["manual_disabled"]:
         raise ValueError(
-            "This event has been manually disabled. "
-            "Use Enable Event first."
+            "This event is manually disabled. Use Enable Event first."
         )
-
-    if event["activation_mode"] == "scheduled":
-        if event_is_expired(event):
-            raise ValueError(
-                "This event's scheduled duration has already ended."
-            )
 
     event_rate = get_event_rate(event_id)
     other_rate = get_active_rate(event_id)
+    combined = other_rate + event_rate
 
-    if other_rate + event_rate > MAX_EVENT_RATE + 0.000001:
+    if combined > MAX_EVENT_RATE + 0.000001:
         raise ValueError(
-            f"Combined event probability would be "
-            f"{other_rate + event_rate:.2f}%. Maximum is 5%."
+            f"Combined event probability would be {combined:.2f}%. "
+            "The maximum is 5%."
         )
 
+    # Activate Now starts the duration from this moment,
+    # regardless of the event's original activation mode.
     now = utc_now()
-
-    # Manual activation starts its duration from this moment.
-    # Scheduled activation retains its configured start time.
-    start_value = (
-        to_db_time(now)
-        if event["activation_mode"] == "manual"
-        else event["start_at"]
-    )
+    now_value = to_db_time(now)
 
     with get_connection() as db:
         db.execute(
@@ -306,7 +279,7 @@ def activate_event(event_id):
                 updated_at = ?
             WHERE event_id = ?
             """,
-            (start_value, to_db_time(now), event_id),
+            (now_value, now_value, event_id),
         )
 
 
@@ -376,6 +349,8 @@ def enable_event(event_id):
                 "Enabling this event would exceed the combined 5% limit."
             )
 
+    now_value = to_db_time(now)
+
     with get_connection() as db:
         db.execute(
             """
@@ -386,12 +361,7 @@ def enable_event(event_id):
                 updated_at = ?
             WHERE event_id = ?
             """,
-            (
-                status,
-                start_value,
-                to_db_time(now),
-                event_id,
-            ),
+            (status, start_value, now_value, event_id),
         )
 
 
@@ -440,16 +410,17 @@ def add_event_collections(event_id, collection_ids):
 
 def set_collection_rate(event_id, collection_id, new_rate):
     if not 0 <= new_rate <= MAX_EVENT_RATE:
-        raise ValueError(
-            "A collection rate must be between 0% and 5%."
-        )
-
-    event = get_event(event_id)
-
-    if event is None:
-        raise ValueError("Event not found.")
+        raise ValueError("A collection rate must be between 0% and 5%.")
 
     with get_connection() as db:
+        event = db.execute(
+            "SELECT * FROM events WHERE event_id = ?",
+            (event_id,),
+        ).fetchone()
+
+        if event is None:
+            raise ValueError("Event not found.")
+
         association = db.execute(
             """
             SELECT 1
@@ -475,13 +446,27 @@ def set_collection_rate(event_id, collection_id, new_rate):
             (event_id, collection_id),
         ).fetchone()
 
-        old_rate = (
-            float(old["drop_rate"] or 0)
-            if old else 0
-        )
+        old_rate = float(old["drop_rate"] or 0) if old else 0
 
-        if event["status"] == "active":
-            current_total = get_active_rate()
+        if event["status"] == "active" and not event["manual_disabled"]:
+            rows = db.execute(
+                """
+                SELECT
+                    e.event_id,
+                    COALESCE(SUM(r.drop_rate), 0) AS total
+                FROM events e
+                LEFT JOIN event_collection_rates r
+                    ON r.event_id = e.event_id
+                WHERE e.status = 'active'
+                  AND e.manual_disabled = 0
+                GROUP BY e.event_id
+                """
+            ).fetchall()
+
+            current_total = sum(
+                float(row["total"] or 0)
+                for row in rows
+            )
 
             if (
                 current_total - old_rate + new_rate
@@ -500,7 +485,6 @@ def set_collection_rate(event_id, collection_id, new_rate):
                 drop_rate
             )
             VALUES (?, ?, ?)
-
             ON CONFLICT(event_id, collection_id)
             DO UPDATE SET drop_rate = excluded.drop_rate
             """,
@@ -528,7 +512,7 @@ def scheduler_tick():
     for event in events:
         event_id = event["event_id"]
 
-        # Manual override always wins.
+        # Manual disable always overrides automatic scheduling.
         if event["manual_disabled"]:
             continue
 
@@ -550,7 +534,6 @@ def scheduler_tick():
                     """,
                     (to_db_time(now), event_id),
                 )
-
             continue
 
         if (
@@ -584,8 +567,7 @@ def event_embed(event_id=None):
     embed = discord.Embed(
         title="✦ Magic Cabinet · Event Settings",
         description=(
-            "Manage special events, collection rates "
-            "and schedules."
+            "Manage special events, collection rates and schedules."
         ),
         color=COLOR,
     )
@@ -612,7 +594,6 @@ def event_embed(event_id=None):
         embed.set_footer(
             text="Magic Cabinet • All schedule times use UTC"
         )
-
         return embed
 
     event = get_event(event_id)
@@ -645,8 +626,7 @@ def event_embed(event_id=None):
     embed.description = (
         f"**Status:** `{event['status'].upper()}`\n"
         f"**Mode:** `{event['activation_mode'].upper()}`\n"
-        f"**Approved:** "
-        f"{'Yes' if event['approved'] else 'No'}\n"
+        f"**Approved:** {'Yes' if event['approved'] else 'No'}\n"
         f"**Manual override:** "
         f"{'Disabled' if event['manual_disabled'] else 'Not disabled'}"
     )
@@ -691,6 +671,36 @@ def event_embed(event_id=None):
 
 
 # =========================================================
+# ASYNC PANEL LOADER
+# =========================================================
+
+def load_panel(event_id=None):
+    """Load database-backed panel information off the event loop."""
+
+    embed = event_embed(event_id)
+    events = get_events()
+
+    collections = (
+        get_available_collections()
+        if event_id
+        else []
+    )
+
+    assigned = (
+        get_event_collections(event_id)
+        if event_id
+        else []
+    )
+
+    return embed, EventSettingsView(
+        selected_event_id=event_id,
+        events=events,
+        available_collections=collections,
+        assigned_collections=assigned,
+    )
+
+
+# =========================================================
 # MODALS
 # =========================================================
 
@@ -722,7 +732,7 @@ class CreateEventModal(discord.ui.Modal, title="Create Event"):
         max_length=5,
     )
 
-    async def on_submit(self, interaction):
+    async def on_submit(self, interaction: discord.Interaction):
         if interaction.user.id != OWNER_ID:
             await interaction.response.send_message(
                 "🔒 Only the Cabinet owner can manage events.",
@@ -739,6 +749,11 @@ class CreateEventModal(discord.ui.Modal, title="Create Event"):
                 raise ValueError(
                     "Mode must be scheduled or manual."
                 )
+
+            name = self.name.value.strip()
+
+            if not name:
+                raise ValueError("Enter an event name.")
 
             days = int(self.duration.value)
 
@@ -773,20 +788,20 @@ class CreateEventModal(discord.ui.Modal, title="Create Event"):
 
             event_id = await asyncio.to_thread(
                 create_event_record,
-                self.name.value.strip(),
+                name,
                 mode,
                 start_at,
                 days,
             )
 
-            embed = await asyncio.to_thread(
-                event_embed,
+            embed, view = await asyncio.to_thread(
+                load_panel,
                 event_id,
             )
 
             await interaction.followup.send(
                 embed=embed,
-                view=EventSettingsView(event_id),
+                view=view,
                 ephemeral=True,
             )
 
@@ -798,7 +813,6 @@ class CreateEventModal(discord.ui.Modal, title="Create Event"):
 
         except Exception:
             logger.exception("Could not create event.")
-
             await interaction.followup.send(
                 "⚠️ The event could not be saved. Check Render logs.",
                 ephemeral=True,
@@ -819,7 +833,14 @@ class RateModal(discord.ui.Modal, title="Set Collection Drop Rate"):
         self.collection_id = collection_id
         self.title = f"Rate · {collection_name[:35]}"
 
-    async def on_submit(self, interaction):
+    async def on_submit(self, interaction: discord.Interaction):
+        if interaction.user.id != OWNER_ID:
+            await interaction.response.send_message(
+                "🔒 Only the Cabinet owner can manage events.",
+                ephemeral=True,
+            )
+            return
+
         await interaction.response.defer(ephemeral=True)
 
         try:
@@ -832,14 +853,14 @@ class RateModal(discord.ui.Modal, title="Set Collection Drop Rate"):
                 value,
             )
 
-            embed = await asyncio.to_thread(
-                event_embed,
+            embed, view = await asyncio.to_thread(
+                load_panel,
                 self.event_id,
             )
 
             await interaction.followup.send(
                 embed=embed,
-                view=EventSettingsView(self.event_id),
+                view=view,
                 ephemeral=True,
             )
 
@@ -851,7 +872,6 @@ class RateModal(discord.ui.Modal, title="Set Collection Drop Rate"):
 
         except Exception:
             logger.exception("Could not update collection rate.")
-
             await interaction.followup.send(
                 "⚠️ Could not update the collection rate.",
                 ephemeral=True,
@@ -864,9 +884,7 @@ class RateModal(discord.ui.Modal, title="Set Collection Drop Rate"):
 
 class EventPicker(discord.ui.Select):
 
-    def __init__(self):
-        events = get_events()
-
+    def __init__(self, events):
         options = [
             discord.SelectOption(
                 label=event["name"][:100],
@@ -892,27 +910,29 @@ class EventPicker(discord.ui.Select):
             row=0,
         )
 
-    async def callback(self, interaction):
+    async def callback(self, interaction: discord.Interaction):
         if self.values[0] == "none":
-            await interaction.response.defer()
+            await interaction.response.send_message(
+                "There are no events yet. Create one first.",
+                ephemeral=True,
+            )
             return
 
         await interaction.response.defer()
 
         try:
-            embed = await asyncio.to_thread(
-                event_embed,
+            embed, view = await asyncio.to_thread(
+                load_panel,
                 self.values[0],
             )
 
             await interaction.edit_original_response(
                 embed=embed,
-                view=EventSettingsView(self.values[0]),
+                view=view,
             )
 
         except Exception:
             logger.exception("Could not open selected event.")
-
             await interaction.followup.send(
                 "⚠️ Could not load this event.",
                 ephemeral=True,
@@ -921,14 +941,12 @@ class EventPicker(discord.ui.Select):
 
 class EventCollectionPicker(discord.ui.Select):
 
-    def __init__(self, event_id):
+    def __init__(self, event_id, collections, assigned):
         self.event_id = event_id
 
-        collections = get_available_collections()
-
-        assigned = {
+        assigned_ids = {
             row["collection_id"]
-            for row in get_event_collections(event_id)
+            for row in assigned
         }
 
         options = [
@@ -936,7 +954,7 @@ class EventCollectionPicker(discord.ui.Select):
                 label=row["name"][:100],
                 value=row["collection_id"],
                 description=row["collection_id"][:100],
-                default=row["collection_id"] in assigned,
+                default=row["collection_id"] in assigned_ids,
             )
             for row in collections[:25]
         ]
@@ -950,13 +968,14 @@ class EventCollectionPicker(discord.ui.Select):
             ]
 
         super().__init__(
-            placeholder="Select EVENT collections...",
+            placeholder="Add EVENT collections...",
             min_values=1,
             max_values=len(options),
             options=options,
+            row=1,
         )
 
-    async def callback(self, interaction):
+    async def callback(self, interaction: discord.Interaction):
         if self.values == ["none"]:
             await interaction.response.send_message(
                 "No EVENT collections are available yet.",
@@ -973,21 +992,20 @@ class EventCollectionPicker(discord.ui.Select):
                 self.values,
             )
 
-            embed = await asyncio.to_thread(
-                event_embed,
+            embed, view = await asyncio.to_thread(
+                load_panel,
                 self.event_id,
             )
 
             await interaction.followup.send(
                 "🌸 Collections saved.",
                 embed=embed,
-                view=EventSettingsView(self.event_id),
+                view=view,
                 ephemeral=True,
             )
 
         except Exception:
             logger.exception("Could not assign event collections.")
-
             await interaction.followup.send(
                 "⚠️ Could not save the event collections.",
                 ephemeral=True,
@@ -996,10 +1014,8 @@ class EventCollectionPicker(discord.ui.Select):
 
 class RateCollectionPicker(discord.ui.Select):
 
-    def __init__(self, event_id):
+    def __init__(self, event_id, collections):
         self.event_id = event_id
-
-        collections = get_event_collections(event_id)
 
         options = [
             discord.SelectOption(
@@ -1028,7 +1044,7 @@ class RateCollectionPicker(discord.ui.Select):
             options=options,
         )
 
-    async def callback(self, interaction):
+    async def callback(self, interaction: discord.Interaction):
         collection_id = self.values[0]
 
         if collection_id == "none":
@@ -1038,33 +1054,29 @@ class RateCollectionPicker(discord.ui.Select):
             )
             return
 
-        try:
-            rows = await asyncio.to_thread(
-                get_event_collections,
+        # The collection name is already stored in the select options.
+        # No database query is needed before opening the modal.
+        selected_option = next(
+            (
+                option for option in self.options
+                if option.value == collection_id
+            ),
+            None,
+        )
+
+        collection_name = (
+            selected_option.label
+            if selected_option
+            else collection_id
+        )
+
+        await interaction.response.send_modal(
+            RateModal(
                 self.event_id,
+                collection_id,
+                collection_name,
             )
-
-            selected = next(
-                row for row in rows
-                if row["collection_id"] == collection_id
-            )
-
-            await interaction.response.send_modal(
-                RateModal(
-                    self.event_id,
-                    collection_id,
-                    selected["name"],
-                )
-            )
-
-        except Exception:
-            logger.exception("Could not open collection rate modal.")
-
-            if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    "⚠️ Could not open the rate editor.",
-                    ephemeral=True,
-                )
+        )
 
 
 # =========================================================
@@ -1073,23 +1085,41 @@ class RateCollectionPicker(discord.ui.Select):
 
 class RatePickerView(discord.ui.View):
 
-    def __init__(self, event_id):
+    def __init__(self, event_id, collections):
         super().__init__(timeout=180)
-        self.add_item(RateCollectionPicker(event_id))
+        self.add_item(
+            RateCollectionPicker(event_id, collections)
+        )
 
 
 class EventSettingsView(discord.ui.View):
 
-    def __init__(self, selected_event_id=None):
+    def __init__(
+        self,
+        selected_event_id=None,
+        events=None,
+        available_collections=None,
+        assigned_collections=None,
+    ):
         super().__init__(timeout=300)
 
         self.selected_event_id = selected_event_id
 
-        self.add_item(EventPicker())
+        # These are passed in from load_panel().
+        # View construction performs no database calls.
+        events = events or []
+        available_collections = available_collections or []
+        assigned_collections = assigned_collections or []
+
+        self.add_item(EventPicker(events))
 
         if selected_event_id:
             self.add_item(
-                EventCollectionPicker(selected_event_id)
+                EventCollectionPicker(
+                    selected_event_id,
+                    available_collections,
+                    assigned_collections,
+                )
             )
 
     async def interaction_check(self, interaction):
@@ -1102,24 +1132,25 @@ class EventSettingsView(discord.ui.View):
 
         return True
 
-    async def update_event_panel(self, interaction):
-        embed = await asyncio.to_thread(
-            event_embed,
+    async def refresh_panel(self, interaction):
+        embed, view = await asyncio.to_thread(
+            load_panel,
             self.selected_event_id,
         )
 
         await interaction.edit_original_response(
             embed=embed,
-            view=EventSettingsView(self.selected_event_id),
+            view=view,
         )
 
     @discord.ui.button(
         label="Create Event",
         emoji="✨",
         style=discord.ButtonStyle.primary,
-        row=1,
+        row=2,
     )
     async def create_event(self, interaction, button):
+        # A modal must be the immediate response.
         await interaction.response.send_modal(
             CreateEventModal()
         )
@@ -1128,7 +1159,7 @@ class EventSettingsView(discord.ui.View):
         label="Approve",
         emoji="✅",
         style=discord.ButtonStyle.success,
-        row=1,
+        row=2,
     )
     async def approve(self, interaction, button):
         if not self.selected_event_id:
@@ -1145,8 +1176,7 @@ class EventSettingsView(discord.ui.View):
                 approve_event,
                 self.selected_event_id,
             )
-
-            await self.update_event_panel(interaction)
+            await self.refresh_panel(interaction)
 
         except ValueError as error:
             await interaction.followup.send(
@@ -1156,7 +1186,6 @@ class EventSettingsView(discord.ui.View):
 
         except Exception:
             logger.exception("Could not approve event.")
-
             await interaction.followup.send(
                 "⚠️ Could not approve this event.",
                 ephemeral=True,
@@ -1166,7 +1195,7 @@ class EventSettingsView(discord.ui.View):
         label="Activate Now",
         emoji="▶️",
         style=discord.ButtonStyle.success,
-        row=1,
+        row=2,
     )
     async def activate(self, interaction, button):
         if not self.selected_event_id:
@@ -1183,8 +1212,7 @@ class EventSettingsView(discord.ui.View):
                 activate_event,
                 self.selected_event_id,
             )
-
-            await self.update_event_panel(interaction)
+            await self.refresh_panel(interaction)
 
         except ValueError as error:
             await interaction.followup.send(
@@ -1194,7 +1222,6 @@ class EventSettingsView(discord.ui.View):
 
         except Exception:
             logger.exception("Could not activate event.")
-
             await interaction.followup.send(
                 "⚠️ Could not activate this event.",
                 ephemeral=True,
@@ -1204,7 +1231,7 @@ class EventSettingsView(discord.ui.View):
         label="Set Drop Rates",
         emoji="📊",
         style=discord.ButtonStyle.primary,
-        row=2,
+        row=3,
     )
     async def rates(self, interaction, button):
         if not self.selected_event_id:
@@ -1214,12 +1241,18 @@ class EventSettingsView(discord.ui.View):
             )
             return
 
+        # Acknowledge immediately; database reads happen in a thread.
         await interaction.response.defer(ephemeral=True)
 
         try:
-            view = await asyncio.to_thread(
-                RatePickerView,
+            collections = await asyncio.to_thread(
+                get_event_collections,
                 self.selected_event_id,
+            )
+
+            view = RatePickerView(
+                self.selected_event_id,
+                collections,
             )
 
             await interaction.followup.send(
@@ -1230,7 +1263,6 @@ class EventSettingsView(discord.ui.View):
 
         except Exception:
             logger.exception("Could not open rate picker.")
-
             await interaction.followup.send(
                 "⚠️ Could not load collection rates.",
                 ephemeral=True,
@@ -1240,7 +1272,7 @@ class EventSettingsView(discord.ui.View):
         label="Enable Event",
         emoji="🔓",
         style=discord.ButtonStyle.success,
-        row=2,
+        row=3,
     )
     async def enable(self, interaction, button):
         if not self.selected_event_id:
@@ -1257,8 +1289,7 @@ class EventSettingsView(discord.ui.View):
                 enable_event,
                 self.selected_event_id,
             )
-
-            await self.update_event_panel(interaction)
+            await self.refresh_panel(interaction)
 
         except ValueError as error:
             await interaction.followup.send(
@@ -1268,7 +1299,6 @@ class EventSettingsView(discord.ui.View):
 
         except Exception:
             logger.exception("Could not enable event.")
-
             await interaction.followup.send(
                 "⚠️ Could not enable this event.",
                 ephemeral=True,
@@ -1278,7 +1308,7 @@ class EventSettingsView(discord.ui.View):
         label="Disable",
         emoji="⛔",
         style=discord.ButtonStyle.danger,
-        row=2,
+        row=3,
     )
     async def disable(self, interaction, button):
         if not self.selected_event_id:
@@ -1295,8 +1325,7 @@ class EventSettingsView(discord.ui.View):
                 disable_event,
                 self.selected_event_id,
             )
-
-            await self.update_event_panel(interaction)
+            await self.refresh_panel(interaction)
 
         except ValueError as error:
             await interaction.followup.send(
@@ -1306,7 +1335,6 @@ class EventSettingsView(discord.ui.View):
 
         except Exception:
             logger.exception("Could not disable event.")
-
             await interaction.followup.send(
                 "⚠️ Could not disable this event.",
                 ephemeral=True,
@@ -1316,17 +1344,16 @@ class EventSettingsView(discord.ui.View):
         label="Refresh",
         emoji="🔄",
         style=discord.ButtonStyle.secondary,
-        row=2,
+        row=3,
     )
     async def refresh(self, interaction, button):
         await interaction.response.defer()
 
         try:
-            await self.update_event_panel(interaction)
+            await self.refresh_panel(interaction)
 
         except Exception:
             logger.exception("Could not refresh event panel.")
-
             await interaction.followup.send(
                 "⚠️ Could not refresh the panel.",
                 ephemeral=True,
@@ -1370,7 +1397,6 @@ class Event(commands.Cog):
         description="Open the Magic Cabinet event settings panel.",
     )
     async def settings(self, interaction: discord.Interaction):
-
         if interaction.user.id != OWNER_ID:
             await interaction.response.send_message(
                 "🔒 Only the Magic Cabinet owner can manage events.",
@@ -1378,15 +1404,13 @@ class Event(commands.Cog):
             )
             return
 
-        # Acknowledge immediately to avoid Discord's 3-second timeout.
+        # Acknowledge the slash command immediately.
         await interaction.response.defer(ephemeral=True)
 
         try:
             embed, view = await asyncio.to_thread(
-                lambda: (
-                    event_embed(),
-                    EventSettingsView(),
-                )
+                load_panel,
+                None,
             )
 
             await interaction.followup.send(
