@@ -25,14 +25,14 @@ ONGOING = "<:ongoing:1554879618199199804>"
 UNCLAIMED = "<:rewardsu:1554880110811680798>"
 CLAIMED = "<:cutepeach:1554880440534573108>"
 
-FIRST_IMAGE = (
+HEADER_IMAGE = (
     "https://raw.githubusercontent.com/shibu246800/"
     "Yeosang-s-magic-cabinet-/refs/heads/main/"
     "magic_cabinet/cogs/profile/"
     "file_000000003db08211ad3ae967854e2c2a.png"
 )
 
-LAST_IMAGE = (
+FOOTER_IMAGE = (
     "https://raw.githubusercontent.com/shibu246800/"
     "Yeosang-s-magic-cabinet-/refs/heads/main/"
     "magic_cabinet/cogs/profile/"
@@ -45,9 +45,18 @@ VAULT_NAMES = {
     "BG": "GOLDEN THREAD",
 }
 
-DATA_FILE = Path(__file__).resolve().parents[1] / "data" / "collections.json"
+DATA_FILE = (
+    Path(__file__).resolve().parents[1]
+    / "data"
+    / "collections.json"
+)
 
-ALL_CARDS = NORMAL_CARDS + RARE_CARDS + EPIC_CARDS + LIMITED_CARDS
+ALL_CARDS = (
+    NORMAL_CARDS
+    + RARE_CARDS
+    + EPIC_CARDS
+    + LIMITED_CARDS
+)
 
 
 # ── Collection data ────────────────────────────────────
@@ -77,7 +86,12 @@ def load_collections():
 
 
 def get_collection_id(collection):
-    return str(collection.get("id", collection.get("collection_id", "")))
+    return str(
+        collection.get(
+            "id",
+            collection.get("collection_id", "")
+        )
+    )
 
 
 def get_collection_name(collection):
@@ -91,7 +105,7 @@ def get_collection_vault(collection):
 # ── Album database ─────────────────────────────────────
 
 def get_player_progress(user_id):
-    """Fetch album ownership and claimed rewards."""
+    """Fetch owned cards and claimed collection rewards."""
 
     with get_connection() as connection:
         rows = connection.execute(
@@ -120,8 +134,12 @@ def get_player_progress(user_id):
 
 # ── Player-specific collections ────────────────────────
 
-def get_player_collections(collections, owned_ids, claimed_collections):
-    """Return only collections belonging to this player."""
+def get_player_collections(
+    collections,
+    owned_ids,
+    claimed_collections,
+):
+    """Show only collections recorded for this player."""
 
     player_collection_ids = {
         str(card.get("collection_id", ""))
@@ -141,6 +159,7 @@ def get_player_collections(collections, owned_ids, claimed_collections):
 # ── Collection progress ─────────────────────────────────
 
 def get_progress(collection_id, owned_ids, claimed_collections):
+
     collection_cards = [
         card for card in ALL_CARDS
         if str(card.get("collection_id", "")) == collection_id
@@ -165,39 +184,57 @@ def get_progress(collection_id, owned_ids, claimed_collections):
 
 # ── Album embeds ───────────────────────────────────────
 
-def build_album_embed(user, page, collections, progress_data):
+def build_album_embeds(page, collections, progress_data):
+    """Build the three embeds: header, information and footer."""
+
     owned_ids, claimed_collections = progress_data
 
-    total_pages = max(1, (len(collections) + PAGE_SIZE - 1) // PAGE_SIZE)
+    total_pages = max(
+        1,
+        (len(collections) + PAGE_SIZE - 1) // PAGE_SIZE,
+    )
+
     page = max(0, min(page, total_pages - 1))
 
     start = page * PAGE_SIZE
     page_collections = collections[start:start + PAGE_SIZE]
 
-    embed = discord.Embed(
-        title="📖 YOUR ALBUM",
+    # 1. HEADER EMBED
+
+    header_embed = discord.Embed(
+        color=EMBED_COLOR,
+    )
+    header_embed.set_image(url=HEADER_IMAGE)
+
+    # 2. COLLECTION INFORMATION EMBED
+
+    info_embed = discord.Embed(
         description=(
-            "Your collections, gathered beneath the Cabinet's "
-            "watchful pages, turn them to revive magic˚⊹♡\n\n"
+            "*Your collections, gathered beneath the Cabinet's "
+            "watchful pages, turn them to revive magic*˚⊹♡\n\n"
         ),
         color=EMBED_COLOR,
     )
 
-    embed.set_image(url=FIRST_IMAGE)
-
     current_vault = None
 
     for collection in page_collections:
+
         collection_id = get_collection_id(collection)
         name = get_collection_name(collection)
         vault = get_collection_vault(collection)
 
         if vault != current_vault:
             current_vault = vault
+
             series_name = VAULT_NAMES.get(
-                vault, vault or "OTHER COLLECTIONS"
+                vault,
+                vault or "OTHER COLLECTIONS",
             )
-            embed.description += f"__**{series_name}**__\n"
+
+            info_embed.description += (
+                f"__**{series_name}**__\n"
+            )
 
         emoji, count, maximum, status = get_progress(
             collection_id,
@@ -205,12 +242,15 @@ def build_album_embed(user, page, collections, progress_data):
             claimed_collections,
         )
 
-        embed.description += (
-            f"{emoji} **{name}** · ID: `{collection_id}` · "
+        info_embed.description += (
+            f"{emoji} **{name}** · "
+            f"ID: `{collection_id}` · "
             f"{count}/{maximum} Cards\n"
         )
 
-    embed.description += (
+    # Status legend
+
+    info_embed.description += (
         "\n────────────────────────\n"
         f"{ONGOING} Ongoing\n"
         f"{UNCLAIMED} Completed · Reward Unclaimed\n"
@@ -218,19 +258,31 @@ def build_album_embed(user, page, collections, progress_data):
         "\n╰─────── ⋆⋅☆⋅⋆ ───────╯"
     )
 
-    embed.set_footer(text=f"Page {page + 1} / {total_pages}")
-    return embed
+    info_embed.set_footer(
+        text=f"Page {page + 1} / {total_pages}"
+    )
 
+    # 3. FOOTER EMBED
 
-def build_album_last_embed():
-    embed = discord.Embed(color=EMBED_COLOR)
-    embed.set_image(url=LAST_IMAGE)
-    return embed
+    footer_embed = discord.Embed(
+        color=EMBED_COLOR,
+    )
+    footer_embed.set_image(url=FOOTER_IMAGE)
+
+    return [
+        header_embed,
+        info_embed,
+        footer_embed,
+    ]
 
 
 # ── Search modal ───────────────────────────────────────
 
-class AlbumSearchModal(discord.ui.Modal, title="Search Your Album"):
+class AlbumSearchModal(
+    discord.ui.Modal,
+    title="Search Your Album",
+):
+
     collection_id = discord.ui.TextInput(
         label="Collection ID",
         placeholder="Example: BB_1",
@@ -244,12 +296,15 @@ class AlbumSearchModal(discord.ui.Modal, title="Search Your Album"):
         self.album_view = album_view
 
     async def on_submit(self, interaction: discord.Interaction):
+
         searched_id = self.collection_id.value.strip().upper()
 
         index = next(
             (
-                i for i, collection in enumerate(self.album_view.collections)
-                if get_collection_id(collection).upper() == searched_id
+                i for i, collection
+                in enumerate(self.album_view.collections)
+                if get_collection_id(collection).upper()
+                == searched_id
             ),
             None,
         )
@@ -271,15 +326,14 @@ class AlbumSearchModal(discord.ui.Modal, title="Search Your Album"):
             interaction.user.id,
         )
 
-        embed = build_album_embed(
-            interaction.user,
+        embeds = build_album_embeds(
             self.album_view.page,
             self.album_view.collections,
             progress_data,
         )
 
         await interaction.edit_original_response(
-            embeds=[embed, build_album_last_embed()],
+            embeds=embeds,
             view=self.album_view,
         )
 
@@ -287,28 +341,35 @@ class AlbumSearchModal(discord.ui.Modal, title="Search Your Album"):
 # ── Album buttons ──────────────────────────────────────
 
 class AlbumView(discord.ui.View):
+
     def __init__(self, user_id, collections):
         super().__init__(timeout=180)
+
         self.user_id = user_id
         self.collections = collections
         self.page = 0
+
         self.update_buttons()
 
     def update_buttons(self):
+
         total_pages = max(
             1,
             (len(self.collections) + PAGE_SIZE - 1) // PAGE_SIZE,
         )
+
         self.previous_button.disabled = self.page <= 0
         self.next_button.disabled = self.page >= total_pages - 1
 
     async def interaction_check(self, interaction: discord.Interaction):
+
         if interaction.user.id != self.user_id:
             await interaction.response.send_message(
                 "This album belongs to another player.",
                 ephemeral=True,
             )
             return False
+
         return True
 
     @discord.ui.button(
@@ -321,6 +382,7 @@ class AlbumView(discord.ui.View):
         interaction: discord.Interaction,
         button: discord.ui.Button,
     ):
+
         self.page -= 1
         self.update_buttons()
 
@@ -331,15 +393,14 @@ class AlbumView(discord.ui.View):
             interaction.user.id,
         )
 
-        embed = build_album_embed(
-            interaction.user,
+        embeds = build_album_embeds(
             self.page,
             self.collections,
             progress_data,
         )
 
         await interaction.edit_original_response(
-            embeds=[embed, build_album_last_embed()],
+            embeds=embeds,
             view=self,
         )
 
@@ -353,6 +414,7 @@ class AlbumView(discord.ui.View):
         interaction: discord.Interaction,
         button: discord.ui.Button,
     ):
+
         self.page += 1
         self.update_buttons()
 
@@ -363,15 +425,14 @@ class AlbumView(discord.ui.View):
             interaction.user.id,
         )
 
-        embed = build_album_embed(
-            interaction.user,
+        embeds = build_album_embeds(
             self.page,
             self.collections,
             progress_data,
         )
 
         await interaction.edit_original_response(
-            embeds=[embed, build_album_last_embed()],
+            embeds=embeds,
             view=self,
         )
 
@@ -386,12 +447,16 @@ class AlbumView(discord.ui.View):
         interaction: discord.Interaction,
         button: discord.ui.Button,
     ):
-        await interaction.response.send_modal(AlbumSearchModal(self))
+
+        await interaction.response.send_modal(
+            AlbumSearchModal(self)
+        )
 
 
 # ── /album command ─────────────────────────────────────
 
 class Album(commands.Cog):
+
     def __init__(self, bot):
         self.bot = bot
 
@@ -400,10 +465,13 @@ class Album(commands.Cog):
         description="View your personal collection progress.",
     )
     async def album(self, interaction: discord.Interaction):
+
         await interaction.response.defer(thinking=True)
 
         try:
-            collections = await asyncio.to_thread(load_collections)
+            collections = await asyncio.to_thread(
+                load_collections
+            )
 
             progress_data = await asyncio.to_thread(
                 get_player_progress,
@@ -418,17 +486,19 @@ class Album(commands.Cog):
                 claimed_collections,
             )
 
-            view = AlbumView(interaction.user.id, collections)
+            view = AlbumView(
+                interaction.user.id,
+                collections,
+            )
 
-            embed = build_album_embed(
-                interaction.user,
+            embeds = build_album_embeds(
                 view.page,
                 collections,
                 progress_data,
             )
 
             await interaction.followup.send(
-                embeds=[embed, build_album_last_embed()],
+                embeds=embeds,
                 view=view,
             )
 
