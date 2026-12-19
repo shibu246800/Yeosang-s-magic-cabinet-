@@ -943,7 +943,7 @@ class EventSettingsView(discord.ui.View):
 
     @discord.ui.button(
         label="Set Drop Rates",
-        emoji="％",
+        emoji="📊",
         style=discord.ButtonStyle.primary,
         row=2,
     )
