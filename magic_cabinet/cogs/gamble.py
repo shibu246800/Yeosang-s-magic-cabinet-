@@ -1,3 +1,4 @@
+
 """Gambler system for Yeosang's Magic Cabinet.
 
 Includes multi-card sales, protected first copies, channel setup, offers and
@@ -16,6 +17,7 @@ import random
 import re
 import time
 from collections import Counter
+from datetime import datetime, timezone
 from typing import Any
 
 import discord
@@ -303,7 +305,7 @@ def _active_sunflare(user_id: int) -> bool:
                 AND activated_at IS NOT NULL AND expires_at > ?
                 AND (uses_remaining IS NULL OR uses_remaining > 0)
                 ORDER BY activated_at ASC LIMIT 1""",
-                (user_id, _now())).fetchone()
+                (user_id, datetime.now(timezone.utc).isoformat())).fetchone()
             return row is not None
     except Exception:
         log.debug("Sunflare lookup unavailable; normal payout used.", exc_info=True)
@@ -444,7 +446,7 @@ def _apply_sale(
                         WHERE user_id = ? AND LOWER(booster_id) = 'sunflare'
                         AND activated_at IS NOT NULL AND expires_at > ?
                         AND (uses_remaining IS NULL OR uses_remaining > 0)
-                        ORDER BY activated_at ASC LIMIT 1""", (user_id, _now())).fetchone()
+                        ORDER BY activated_at ASC LIMIT 1""", (user_id, datetime.now(timezone.utc).isoformat())).fetchone()
                     if ticket:
                         # Unlimited Sunflare (NULL uses_remaining) lasts for its
                         # activated 24-hour window and is not consumed per sale.
@@ -651,30 +653,57 @@ class Gambler(commands.Cog):
         channel4: discord.TextChannel | None = None,
         channel5: discord.TextChannel | None = None,
     ):
+        # Acknowledge immediately: channel setup includes a database write.
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
         if not interaction.user.guild_permissions.administrator:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "Administrator permission is required.", ephemeral=True
             )
             return
-        selected = [c for c in (channel1, channel2, channel3, channel4, channel5) if c is not None]
+
+        selected = [
+            c for c in (channel1, channel2, channel3, channel4, channel5)
+            if c is not None
+        ]
+
         if len({c.id for c in selected}) != len(selected):
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "Please choose each gambling channel only once.", ephemeral=True
             )
             return
+
         if announcement_channel.id in {c.id for c in selected}:
-            await interaction.response.send_message(
-                "Keep the announcement channel separate from the gambling channels.", ephemeral=True
+            await interaction.followup.send(
+                "Keep the announcement channel separate from the gambling channels.",
+                ephemeral=True,
             )
             return
-        await asyncio.to_thread(_save_gamble_channels, interaction.guild_id, selected, announcement_channel)
-        await interaction.response.send_message(
+
+        try:
+            await asyncio.to_thread(
+                _save_gamble_channels,
+                interaction.guild_id,
+                selected,
+                announcement_channel,
+            )
+        except Exception:
+            log.exception("Gambler channel setup failed")
+            await interaction.followup.send(
+                "The Gambler couldn't save his channel settings. Please try again.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.followup.send(
             embed=discord.Embed(
                 title="🎩 Gambler's Den Configured",
-                description="**Allowed /gamble channels:**\n"
-                            + "\n".join(c.mention for c in selected)
-                            + f"\n\n**Announcement channel:** {announcement_channel.mention}\n\n"
-                              "He may speak here whenever he pleases.",
+                description=(
+                    "**Allowed /gamble channels:**\\n"
+                    + "\\n".join(c.mention for c in selected)
+                    + f"\\n\\n**Announcement channel:** {announcement_channel.mention}\\n\\n"
+                      "He may speak here whenever he pleases."
+                ),
                 color=COLOR,
             ),
             ephemeral=True,
