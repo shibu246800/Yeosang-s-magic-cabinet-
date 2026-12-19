@@ -1,4 +1,3 @@
-
 """Gambler system for Yeosang's Magic Cabinet.
 
 Includes multi-card sales, protected first copies, channel setup, offers and
@@ -72,6 +71,7 @@ STICKER_COOLDOWN_SECONDS = 12 * 60
 OFFER_TIMEOUT_SECONDS = 5 * 60
 ANNOUNCEMENT_MIN_SECONDS = 18 * 60
 ANNOUNCEMENT_MAX_SECONDS = 55 * 60
+DEMAND_REQUEST_CHANCE = 0.04  # Rarely, the Gambler asks the player to name a price.
 
 
 def _now() -> int:
@@ -623,6 +623,214 @@ class SaleView(discord.ui.View):
                 pass
 
 
+class DemandPromptView(discord.ui.View):
+    """Public prompt that lets the player submit their demanded total price."""
+
+    def __init__(
+        self, cog: "Gambler", guild_id: int, user_id: int,
+        lines: list[dict[str, Any]], base: int, sunflare_available: bool,
+    ):
+        super().__init__(timeout=OFFER_TIMEOUT_SECONDS)
+        self.cog = cog
+        self.guild_id = guild_id
+        self.user_id = user_id
+        self.lines = lines
+        self.base = base
+        self.sunflare_available = sunflare_available
+        self.message: discord.WebhookMessage | None = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "The Gambler is listening to the player who brought these cards.",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    @discord.ui.button(
+        label="Name your price", style=discord.ButtonStyle.primary, emoji="💰"
+    )
+    async def name_price(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        await interaction.response.send_modal(
+            DemandModal(
+                self.cog, self.guild_id, self.user_id,
+                self.lines, self.base, self.sunflare_available,
+            )
+        )
+
+    async def on_timeout(self):
+        for child in self.children:
+            child.disabled = True
+        if self.message:
+            try:
+                await self.message.edit(
+                    content="*The Gambler loses interest and returns to polishing his glasses.*",
+                    view=None,
+                )
+            except (discord.NotFound, discord.HTTPException):
+                pass
+
+
+class DemandModal(discord.ui.Modal, title="The Gambler — Your Demands"):
+    demanded_glimmers = discord.ui.TextInput(
+        label="How many Glimmers do you want?",
+        placeholder="Enter your total demand, e.g. 1500",
+        min_length=1,
+        max_length=10,
+        required=True,
+    )
+
+    def __init__(
+        self, cog: "Gambler", guild_id: int, user_id: int,
+        lines: list[dict[str, Any]], base: int, sunflare_available: bool,
+    ):
+        super().__init__(timeout=OFFER_TIMEOUT_SECONDS)
+        self.cog = cog
+        self.guild_id = guild_id
+        self.user_id = user_id
+        self.lines = lines
+        self.base = base
+        self.sunflare_available = sunflare_available
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "These negotiations belong to another player.", ephemeral=True
+            )
+            return
+
+        raw = str(self.demanded_glimmers.value).strip().replace(",", "")
+        if not raw.isdigit():
+            await interaction.response.send_message(
+                "Please enter a whole number of Glimmers.", ephemeral=True
+            )
+            return
+
+        demand = int(raw)
+        if demand <= 0 or demand > 2_000_000_000:
+            await interaction.response.send_message(
+                "Enter an amount between 1 and 2,000,000,000 Glimmers.",
+                ephemeral=True,
+            )
+            return
+
+        # Preserve the guaranteed minimum card values. The Gambler may still
+        # reject a demand that is higher than the amount he is willing to pay.
+        if demand < self.base:
+            await interaction.response.send_message(
+                f"Your demand must be at least the guaranteed card value of "
+                f"**{self.base:,} {GLIMMER}**.",
+                ephemeral=True,
+            )
+            return
+
+        mood = await asyncio.to_thread(_get_mood, self.guild_id)
+        maximum_acceptable = int(self.base * 1.25)
+
+        if demand > maximum_acceptable:
+            embed = discord.Embed(
+                title="🎩 The Gambler Refuses",
+                description=(
+                    "*The Gambler studies your demand, then slowly shakes his head.*\n\n"
+                    f"**Your demand:** {demand:,} {GLIMMER}\n"
+                    f"**His limit:** {maximum_acceptable:,} {GLIMMER}\n\n"
+                    "“Goodness. I admire your confidence, but I am not made of money. "
+                    "No deal.”\n\n"
+                    "Your cards and Glimmers remain untouched."
+                ),
+                color=COLOR,
+            )
+            _apply_sticker(embed, "rejected", mood)
+            await interaction.response.send_message(embed=embed, ephemeral=False)
+            return
+
+        # Revalidate inventory before presenting an acceptance. The actual sale
+        # is revalidated again transactionally when the player accepts.
+        try:
+            await asyncio.to_thread(
+                _validate_sale, self.user_id,
+                Counter({line["card_id"]: line["count"] for line in self.lines}),
+            )
+        except ValueError as exc:
+            embed = discord.Embed(
+                title="🎩 The Gambler Withdraws",
+                description=f"*The Gambler checks your Bag again.*\n\n{exc}",
+                color=COLOR,
+            )
+            _apply_sticker(embed, "rejected", mood)
+            await interaction.response.send_message(embed=embed, ephemeral=False)
+            return
+
+        embed = discord.Embed(
+            title="🎩 The Gambler Considers Your Demands",
+            description=(
+                "*The Gambler taps his fingers against the table, then gives a small nod.*\n\n"
+                f"**Your demand:** {demand:,} {GLIMMER}\n"
+                f"**Cards offered:** {sum(line['count'] for line in self.lines)}\n\n"
+                "“Hmph. I suppose I can live with that. We have a deal.”"
+                "\n\nPress **Accept deal** to complete the sale. Your cards will only "
+                "be removed after you accept."
+            ),
+            color=COLOR,
+        )
+        _apply_sticker(embed, "special", mood)
+        view = DemandDecisionView(
+            self.cog, self.guild_id, self.user_id, self.lines,
+            demand, self.sunflare_available,
+        )
+        await interaction.response.send_message(
+            embed=embed, view=view, ephemeral=False
+        )
+        try:
+            view.message = await interaction.original_response()
+        except (discord.NotFound, discord.HTTPException):
+            pass
+
+
+class DemandDecisionView(SaleView):
+    """Uses the normal safe sale transaction, but pays the player's demanded total."""
+
+    def __init__(
+        self, cog: "Gambler", guild_id: int, user_id: int,
+        lines: list[dict[str, Any]], demand: int, sunflare_available: bool,
+    ):
+        super().__init__(
+            cog, guild_id, user_id, lines, demand,
+            {"name": "Player's Demand", "bonus": 0, "kind": "demand"},
+            sunflare_available,
+        )
+        self.children[0].label = "Accept deal"
+
+    def _make_embed(self) -> discord.Embed:
+        cards_text = "\n".join(
+            f"{RARITY_EMOTES[line['rarity']]} **{line['name']}** · "
+            f"`#{line['card_id']}` ×{line['count']}"
+            for line in self.lines
+        )
+        mood = _get_mood(self.guild_id)
+        embed = discord.Embed(
+            title="🎩 The Gambler Accepts Your Demand",
+            description=(
+                "*The Gambler slides the proposed amount across the table.*\n\n"
+                f"{cards_text}\n\n"
+                f"**Agreed payment:** {self.base:,} {GLIMMER}"
+                + (
+                    f"\n**Sunflare payout (2×):** {self.base * 2:,} {GLIMMER}"
+                    if self.sunflare_available else ""
+                )
+                + "\n\nPress **Accept deal** to sell these duplicates, or **Reject** "
+                  "to walk away. Your Album copies remain protected."
+            ),
+            color=COLOR,
+        )
+        embed.set_footer(text=f"This agreement expires in {OFFER_TIMEOUT_SECONDS // 60} minutes.")
+        _apply_sticker(embed, "special", mood)
+        return embed
+
+
 class Gambler(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -715,7 +923,7 @@ class Gambler(commands.Cog):
     async def gamble(self, interaction: discord.Interaction, card_id: str):
         # Defer immediately so Discord does not expire the slash-command interaction
         # while database lookups and offer construction are running.
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await interaction.response.defer(ephemeral=False, thinking=True)
         if interaction.guild_id is None:
             await interaction.followup.send("Use this command inside a server.", ephemeral=True)
             return
@@ -746,18 +954,42 @@ class Gambler(commands.Cog):
                     "kind": "counter",
                 }
             sunflare = await asyncio.to_thread(_active_sunflare, interaction.user.id)
+
+            # Rare alternative negotiation: the Gambler publicly invites the
+            # player to name their total price instead of making the usual offer.
+            if random.random() < DEMAND_REQUEST_CHANCE:
+                mood = await asyncio.to_thread(_get_mood, interaction.guild_id)
+                prompt = discord.Embed(
+                    title="🎩 The Gambler Wants to Hear Your Demands",
+                    description=(
+                        "*The Gambler leans back, studying the cards in your hands.*\n\n"
+                        "“Hmm… I would like to hear your demands. How much do you want?”"
+                    ),
+                    color=COLOR,
+                )
+                _apply_sticker(prompt, "offer", mood)
+                view = DemandPromptView(
+                    self, interaction.guild_id, interaction.user.id,
+                    lines, base, sunflare,
+                )
+                message = await interaction.followup.send(
+                    embed=prompt, view=view, ephemeral=False, wait=True
+                )
+                view.message = message
+                return
+
             view = SaleView(
                 self, interaction.guild_id, interaction.user.id,
                 lines, base, special, sunflare,
             )
             message = await interaction.followup.send(
-                embed=view.offer_embed, view=view, ephemeral=True, wait=True
+                embed=view.offer_embed, view=view, ephemeral=False, wait=True
             )
             view.message = message
         except ValueError as exc:
             error_embed = discord.Embed(description=f"🎩 {exc}", color=COLOR)
             _apply_sticker(error_embed, "rejected", 50)
-            await interaction.followup.send(embed=error_embed, ephemeral=True)
+            await interaction.followup.send(embed=error_embed, ephemeral=False)
         except Exception:
             log.exception("/gamble failed")
             await interaction.followup.send(
