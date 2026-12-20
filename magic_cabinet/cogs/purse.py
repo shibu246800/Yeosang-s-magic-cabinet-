@@ -14,6 +14,13 @@ EMBED_COLOR = discord.Color.from_str("#4E0017")
 
 GLIMMER_EMOTE = "<:glimmer:1554842064464773172>"
 
+HEADER_URL = (
+    "https://raw.githubusercontent.com/shibu246800/"
+    "Yeosang-s-magic-cabinet-/refs/heads/main/"
+    "magic_cabinet/cogs/profile/"
+    "file_000000005d288208bf807002154422a4.png"
+)
+
 
 def get_glimmers(user_id: int) -> int:
     """Return the player's current Glimmer balance."""
@@ -55,6 +62,11 @@ class Purse(commands.Cog):
                 interaction.user.id,
             )
 
+            header_embed = discord.Embed(
+                color=EMBED_COLOR,
+            )
+            header_embed.set_image(url=HEADER_URL)
+
             embed = discord.Embed(
                 description=(
                     f"{GLIMMER_EMOTE} **Glimmers**\n"
@@ -63,12 +75,17 @@ class Purse(commands.Cog):
                 color=EMBED_COLOR,
             )
 
-            await interaction.edit_original_response(embed=embed)
+            await interaction.edit_original_response(
+                embeds=[
+                    header_embed,
+                    embed,
+                ]
+            )
 
         except Exception:
             await interaction.edit_original_response(
                 content="Something went wrong while checking your purse. Please try again.",
-                embed=None,
+                embeds=[],
             )
 
 
