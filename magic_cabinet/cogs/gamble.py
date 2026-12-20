@@ -41,7 +41,7 @@ RARITY_EMOTES = {
     "★★★★": "<:bloodrose_limited:1552761891472810144>",
     "★★★★★": "<:golden_legendary:1552761908652671056>",
 }
-RARITY_MINIMUMS = {"★": 50, "★★": 100, "★★★": 150, "★★★★": 250}
+RARITY_MINIMUMS = {"★": 150, "★★": 300, "★★★": 500, "★★★★": 800}
 RARITY_NAMES = {
     "★": "Normal", "★★": "Rare", "★★★": "Epic",
     "★★★★": "Limited", "★★★★★": "Legendary",
@@ -69,8 +69,6 @@ GAMBLER_STICKERS = {
 
 STICKER_COOLDOWN_SECONDS = 12 * 60
 OFFER_TIMEOUT_SECONDS = 5 * 60
-ANNOUNCEMENT_MIN_SECONDS = 18 * 60
-ANNOUNCEMENT_MAX_SECONDS = 55 * 60
 DEMAND_REQUEST_CHANCE = 0.04  # Rarely, the Gambler asks the player to name a price.
 
 
@@ -367,9 +365,17 @@ def _choose_special(guild_id: int, lines: list[dict[str, Any]], base: int) -> di
         selected = {"name": "Golden Hour", "bonus": max(50, int(base * 0.25)), "kind": "golden"}
     elif active == "lucky_counters":
         lucky = set(json.loads(state.get("lucky_card_ids") or "[]"))
-        count = sum(line["count"] for line in lines if line["card_id"] in lucky)
-        if count:
-            selected = {"name": "Lucky Number", "bonus": 200 * count, "kind": "lucky"}
+        lucky_bonus = sum(
+            line["unit_price"] * line["count"] * 4
+            for line in lines if line["card_id"] in lucky
+        )
+        if lucky_bonus:
+            selected = {
+                "name": "Lucky Number",
+                "bonus": lucky_bonus,
+                "kind": "lucky",
+                "detail": "Selected cards pay 5x their guaranteed minimum",
+            }
 
     if selected["kind"] == "none" and len(rarity_counts) >= 2 and random.random() < 0.04:
         selected = {"name": "Full House Bonus", "bonus": max(75, int(base * 0.15)), "kind": "full_house"}
@@ -1080,6 +1086,7 @@ class Gambler(commands.Cog):
 
     @tasks.loop(seconds=600)
     async def gambler_voice(self):
+        """Rarely announce a business event; never send routine idle chatter."""
         await self.bot.wait_until_ready()
         for guild in list(self.bot.guilds):
             try:
@@ -1089,26 +1096,10 @@ class Gambler(commands.Cog):
                 channel = self.bot.get_channel(announcement_id)
                 if channel is None:
                     continue
+                # This method has its own very low random trigger chance.
                 await self._start_random_event(guild, channel)
-                state = await asyncio.to_thread(_get_state, guild.id)
-                last = int(state.get("last_announcement") or 0)
-                if _now() - last < random.randint(
-                    ANNOUNCEMENT_MIN_SECONDS, ANNOUNCEMENT_MAX_SECONDS
-                ):
-                    continue
-                mood = await asyncio.to_thread(_get_mood, guild.id)
-                embed = discord.Embed(description=_pick_voice_line(mood), color=COLOR)
-                # Not every spontaneous message needs a sticker.
-                if random.random() < 0.72:
-                    _apply_sticker(embed, "announcement", mood)
-                await channel.send(embed=embed)
-                with get_connection() as db:
-                    db.execute(
-                        "UPDATE gambler_state SET last_announcement = ? WHERE guild_id = ?",
-                        (_now(), guild.id),
-                    )
             except Exception:
-                log.exception("Autonomous Gambler message failed for guild %s", guild.id)
+                log.exception("Gambler event check failed for guild %s", guild.id)
 
     @gambler_voice.before_loop
     async def before_gambler_voice(self):
