@@ -8,6 +8,7 @@ legacy cards stored in the Python data files.
 import asyncio
 import logging
 import random
+import time
 from datetime import datetime, timezone
 
 import discord
@@ -26,6 +27,10 @@ from magic_cabinet.weekly_tracker import record_weekly_progress
 
 DROP_CARD_COUNT = 3
 DROP_DURATION = 20
+
+# Owner cooldowns, applied after the 20-second drop ends.
+OWNER_CLAIM_COOLDOWN = 20 * 60
+OWNER_SKIP_COOLDOWN = 5 * 60
 
 OWNER_EMOTE = "<:owner_bag:1552939106731032646>"
 GLIMMER_EMOTE = "<:glimmer:1554842064464773172>"
@@ -329,6 +334,64 @@ def get_rarity_reward(card: dict) -> int:
 
 
 # ── Database helpers ───────────────────────────────────
+
+def ensure_drop_cooldown_table():
+    """Create the persistent cooldown table if it does not exist."""
+    with get_connection() as connection:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS drop_cooldowns (
+                user_id INTEGER PRIMARY KEY,
+                available_at INTEGER NOT NULL
+            )
+            """
+        )
+
+
+def get_drop_cooldown(user_id: int) -> int:
+    """Return the remaining owner cooldown in seconds."""
+    ensure_drop_cooldown_table()
+
+    with get_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT available_at
+            FROM drop_cooldowns
+            WHERE user_id = ?
+            """,
+            (user_id,),
+        ).fetchone()
+
+    if row is None:
+        return 0
+
+    return max(0, int(row["available_at"]) - int(time.time()))
+
+
+def set_drop_cooldown(user_id: int, owner_claimed: bool):
+    """Save the owner's next available drop time in Turso."""
+
+    cooldown = (
+        OWNER_CLAIM_COOLDOWN
+        if owner_claimed
+        else OWNER_SKIP_COOLDOWN
+    )
+
+    available_at = int(time.time()) + cooldown
+
+    ensure_drop_cooldown_table()
+
+    with get_connection() as connection:
+        connection.execute(
+            """
+            INSERT INTO drop_cooldowns (user_id, available_at)
+            VALUES (?, ?)
+            ON CONFLICT(user_id)
+            DO UPDATE SET available_at = excluded.available_at
+            """,
+            (user_id, available_at),
+        )
+
 
 def get_bag_quantity(user_id: int, card_id: int) -> int:
     with get_connection() as connection:
@@ -805,6 +868,7 @@ class CardDropView(discord.ui.View):
         return None
 
     async def on_timeout(self):
+        # Mark the drop closed and determine the owner's final choice.
         async with self.claim_lock:
             self.expired = True
 
@@ -812,11 +876,33 @@ class CardDropView(discord.ui.View):
                 if isinstance(item, CardButton):
                     item.disabled = True
 
+            owner_claimed = any(
+                isinstance(item, CardButton)
+                and item.claimant is not None
+                and item.claimant.id == self.owner_id
+                for item in self.children
+            )
+
+        # Start the owner's cooldown after the 20-second session.
+        # Other players' claims do not affect this decision.
+        try:
+            await asyncio.to_thread(
+                set_drop_cooldown,
+                self.owner_id,
+                owner_claimed,
+            )
+        except Exception:
+            logger.exception(
+                "Failed to save the drop owner's cooldown."
+            )
+
         if self.message is not None:
             try:
                 await self.message.edit(view=self)
             except discord.NotFound:
                 pass
+            except discord.HTTPException:
+                logger.exception("Could not disable expired drop buttons.")
 
             await self.send_results()
 
@@ -1020,6 +1106,29 @@ class Drop(commands.Cog):
                         ),
                         color=CABINET_COLOR,
                     )
+                )
+                return
+
+            # Check the owner's persistent cooldown.
+            remaining = await asyncio.to_thread(
+                get_drop_cooldown,
+                interaction.user.id,
+            )
+
+            if remaining > 0:
+                minutes, seconds = divmod(remaining, 60)
+
+                await interaction.followup.send(
+                    embed=discord.Embed(
+                        description=(
+                            "⏳ **The Cabinet needs a little rest!**\n\n"
+                            f"You can start your next drop in "
+                            f"**{minutes}m {seconds}s**.\n\n"
+                            "Please wait until your cooldown ends."
+                        ),
+                        color=CABINET_COLOR,
+                    ),
+                    ephemeral=True,
                 )
                 return
 
