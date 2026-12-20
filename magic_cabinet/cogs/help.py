@@ -14,6 +14,7 @@ class MagicCabinetHelp(commands.Cog):
         self.bot = bot
 
     @commands.command(name="yhelp")
+    @commands.guild_only()
     async def yhelp(self, ctx):
         """Display the Magic Cabinet command directory."""
 
@@ -21,73 +22,88 @@ class MagicCabinetHelp(commands.Cog):
             title="Yeosang's Magic Cabinet",
             description=(
                 "*A little guide to the magic within the Cabinet.*\n\n"
-                "Here are the commands available to players."
+                "Explore the commands below to discover everything "
+                "the Cabinet has to offer."
             ),
             color=EMBED_COLOR,
         )
 
-        tree = self.bot.tree.get_commands()
+        # -------------------------------------------------
+        # GENERAL
+        # -------------------------------------------------
 
-        for root in tree:
-            category = root.name.replace("_", " ").title()
+        embed.add_field(
+            name="✦ General",
+            value=(
+                "`!yhelp` — View the command directory.\n"
+                "`/cabinet setup` — Configure the Cabinet."
+            ),
+            inline=False,
+        )
 
-            if isinstance(root, discord.app_commands.Group):
-                entries = []
+        # -------------------------------------------------
+        # PLAYER
+        # -------------------------------------------------
 
-                def collect_commands(group):
-                    for command in group.commands:
-                        if isinstance(
-                            command,
-                            discord.app_commands.Group
-                        ):
-                            collect_commands(command)
-                        else:
-                            entries.append(
-                                f"`/{command.qualified_name}` — "
-                                f"{command.description}"
-                            )
+        embed.add_field(
+            name="✦ Player",
+            value=(
+                "`/magic awaken` — Awaken your Magic Cabinet.\n"
+                "`/profile` — View your player profile.\n"
+                "`/purse` — Check your Glimmer balance."
+            ),
+            inline=False,
+        )
 
-                collect_commands(root)
+        # -------------------------------------------------
+        # CARDS & COLLECTIONS
+        # -------------------------------------------------
 
-            else:
-                category = "General"
-                entries = [
-                    f"`/{root.name}` — {root.description}"
-                ]
+        embed.add_field(
+            name="✦ Cards & Collections",
+            value=(
+                "`/drop` — Discover a random card.\n"
+                "`/bag` — View your card inventory.\n"
+                "`/album` — View your collected cards.\n"
+                "`/collection` — Browse collections.\n"
+                "`/merge` — Merge duplicate cards.\n"
+                "`/wild` — Access Wild Card features."
+            ),
+            inline=False,
+        )
 
-            if not entries:
-                continue
+        # -------------------------------------------------
+        # ECONOMY
+        # -------------------------------------------------
 
-            # Keep each embed field within Discord's limits.
-            chunks = []
-            current_chunk = ""
+        embed.add_field(
+            name="✦ Economy",
+            value=(
+                "`/daily` — Claim your daily rewards.\n"
+                "`/weekly` — Claim your weekly rewards.\n"
+                "`/earn` — Earn Glimmers.\n"
+                "`/gamble` — Sell unwanted cards to the Gambler."
+            ),
+            inline=False,
+        )
 
-            for entry in entries:
-                addition = entry + "\n"
+        # -------------------------------------------------
+        # BOOSTERS & EVENTS
+        # -------------------------------------------------
 
-                if len(current_chunk) + len(addition) > 1000:
-                    chunks.append(current_chunk)
-                    current_chunk = ""
+        embed.add_field(
+            name="✦ Boosters & Events",
+            value=(
+                "`/booster` — Explore and activate boosters.\n"
+                "`/event` — Explore available events.\n"
+                "`/rewards` — View available rewards."
+            ),
+            inline=False,
+        )
 
-                current_chunk += addition
-
-            if current_chunk:
-                chunks.append(current_chunk)
-
-            for index, chunk in enumerate(chunks):
-                if len(embed.fields) >= 25:
-                    break
-
-                field_name = (
-                    category if index == 0
-                    else f"{category} (continued)"
-                )
-
-                embed.add_field(
-                    name=field_name,
-                    value=chunk,
-                    inline=False,
-                )
+        # -------------------------------------------------
+        # FOOTER
+        # -------------------------------------------------
 
         embed.set_footer(
             text="Yeosang's Magic Cabinet • Command Guide"
