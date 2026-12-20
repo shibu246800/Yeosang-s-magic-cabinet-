@@ -1,3 +1,4 @@
+
 """Magic Cabinet personal album."""
 
 import asyncio
@@ -9,10 +10,12 @@ from discord import app_commands
 from discord.ext import commands
 
 from magic_cabinet.database import get_connection
+
 from magic_cabinet.data.normal import CARDS as NORMAL_CARDS
 from magic_cabinet.data.rare import CARDS as RARE_CARDS
 from magic_cabinet.data.epic import CARDS as EPIC_CARDS
 from magic_cabinet.data.limited import CARDS as LIMITED_CARDS
+from magic_cabinet.data.collections import COLLECTIONS as LEGACY_COLLECTIONS
 
 
 # ── Album settings ─────────────────────────────────────
@@ -46,7 +49,7 @@ VAULT_NAMES = {
 
 VALID_VAULTS = {"BB", "GG", "BG"}
 
-# Only these six base-card slots count toward collection completion.
+# The six base-card slots. Legendary is not included.
 BASE_RARITIES = {"★", "★★", "★★★", "★★★★"}
 
 DATA_FILE = (
@@ -66,10 +69,10 @@ ALL_CARDS = (
 # ── Helpers ────────────────────────────────────────────
 
 def _row_value(row, key, index):
-    """Read a value from either a sqlite Row or tuple-like row."""
+    """Read a value from a DatabaseRow or tuple-like row."""
     try:
         return row[key]
-    except (KeyError, IndexError, TypeError):
+    except (KeyError, IndexError, TypeError, ValueError):
         return row[index]
 
 
@@ -79,6 +82,7 @@ def _vault_from_collection_id(collection_id):
 
 def _legacy_card_map():
     """Build a lookup for cards stored in the original Python files."""
+
     result = {}
 
     for card in ALL_CARDS:
@@ -92,10 +96,20 @@ def _legacy_card_map():
         if rarity not in BASE_RARITIES:
             continue
 
+        legacy_collection = LEGACY_COLLECTIONS.get(
+            collection_id,
+            {},
+        )
+
+        vault = str(
+            legacy_collection.get("vault")
+            or _vault_from_collection_id(collection_id)
+        ).upper()
+
         result[card_id] = {
             "collection_id": collection_id,
             "rarity": rarity,
-            "vault": _vault_from_collection_id(collection_id),
+            "vault": vault,
         }
 
     return result
@@ -111,7 +125,7 @@ def load_collections():
 
     collections_by_id = {}
 
-    # Existing legacy collection definitions.
+    # Load existing legacy collection definitions.
     if DATA_FILE.exists():
         with DATA_FILE.open("r", encoding="utf-8") as file:
             data = json.load(file)
@@ -133,26 +147,34 @@ def load_collections():
 
                 item = dict(item)
                 item["id"] = collection_id
-                item["vault"] = (
-                    str(item.get("vault") or
-                        _vault_from_collection_id(collection_id)).upper()
-                )
+
+                item["vault"] = str(
+                    item.get("vault")
+                    or LEGACY_COLLECTIONS.get(
+                        collection_id, {}
+                    ).get("vault")
+                    or _vault_from_collection_id(collection_id)
+                ).upper()
 
                 collections_by_id[collection_id] = item
 
-    # Add collections created/uploaded through the database.
+    # Load database collections.
     with get_connection() as connection:
         rows = connection.execute(
             """
-            SELECT collection_id, name, series
+            SELECT collection_id, name, vault, series
             FROM collections
             """
         ).fetchall()
 
     for row in rows:
-        collection_id = str(_row_value(row, "collection_id", 0))
+        collection_id = str(
+            _row_value(row, "collection_id", 0)
+        )
+
         name = _row_value(row, "name", 1)
-        series = _row_value(row, "series", 2)
+        vault = _row_value(row, "vault", 2)
+        series = _row_value(row, "series", 3)
 
         if not collection_id:
             continue
@@ -162,10 +184,15 @@ def load_collections():
         collections_by_id[collection_id] = {
             **existing,
             "id": collection_id,
-            "name": name or existing.get("name", "Unnamed Collection"),
+            "name": name or existing.get(
+                "name", "Unnamed Collection"
+            ),
             "series": series or existing.get("series", ""),
-            "vault": existing.get("vault")
-            or _vault_from_collection_id(collection_id),
+            "vault": str(
+                vault
+                or existing.get("vault")
+                or _vault_from_collection_id(collection_id)
+            ).upper(),
         }
 
     return sorted(
@@ -205,14 +232,14 @@ def get_collection_vault(collection):
 
 def get_player_progress(user_id):
     """
-    Fetch the player's owned cards, selected vaults and claimed rewards.
+    Fetch owned cards, selected vaults and claimed rewards.
 
-    Database card records take priority over legacy card definitions when
-    the same numeric Card ID exists in both sources.
+    Database card records take priority over legacy definitions.
     """
 
     with get_connection() as connection:
 
+        # Owned card IDs.
         bag_rows = connection.execute(
             """
             SELECT card_id
@@ -222,6 +249,7 @@ def get_player_progress(user_id):
             (user_id,),
         ).fetchall()
 
+        # Claimed collection rewards.
         claimed_rows = connection.execute(
             """
             SELECT collection_id
@@ -231,6 +259,7 @@ def get_player_progress(user_id):
             (user_id,),
         ).fetchall()
 
+        # Player-selected vaults.
         vault_rows = connection.execute(
             """
             SELECT vault
@@ -255,11 +284,14 @@ def get_player_progress(user_id):
             for row in vault_rows
         } & VALID_VAULTS
 
-        # Look up all owned cards in Turso.
         database_card_map = {}
+        database_card_ids = set()
 
+        # Look up owned cards in Turso.
         if owned_ids:
-            placeholders = ", ".join("?" for _ in owned_ids)
+            placeholders = ", ".join(
+                "?" for _ in owned_ids
+            )
 
             card_rows = connection.execute(
                 f"""
@@ -271,7 +303,15 @@ def get_player_progress(user_id):
             ).fetchall()
 
             for row in card_rows:
-                card_id = str(_row_value(row, "card_id", 0))
+                card_id = str(
+                    _row_value(row, "card_id", 0)
+                )
+
+                # Record every database card ID, including Legendary.
+                # This prevents an ID collision from falling back to
+                # an unrelated legacy base card.
+                database_card_ids.add(card_id)
+
                 rarity = _row_value(row, "rarity", 2)
 
                 if rarity not in BASE_RARITIES:
@@ -292,12 +332,15 @@ def get_player_progress(user_id):
                     "vault": vault,
                 }
 
-    # Legacy fallback. Database entries take priority.
+    # Use legacy definitions only when the ID does not exist in Turso.
     card_map = {}
 
     for card_id in owned_ids:
-        if card_id in database_card_map:
-            card_map[card_id] = database_card_map[card_id]
+
+        if card_id in database_card_ids:
+            if card_id in database_card_map:
+                card_map[card_id] = database_card_map[card_id]
+
         elif card_id in LEGACY_CARD_MAP:
             card_map[card_id] = LEGACY_CARD_MAP[card_id]
 
@@ -312,7 +355,7 @@ def get_player_progress(user_id):
 # ── Player-specific collections ────────────────────────
 
 def get_player_collections(collections, progress_data):
-    """Show collections in which the player owns at least one base card."""
+    """Show collections where the player owns at least one base card."""
 
     (
         owned_ids,
@@ -324,11 +367,13 @@ def get_player_collections(collections, progress_data):
     player_collection_ids = {
         card_map[card_id]["collection_id"]
         for card_id in owned_ids
-        if card_id in card_map
-        and card_map[card_id]["vault"] in selected_vaults
+        if (
+            card_id in card_map
+            and card_map[card_id]["vault"] in selected_vaults
+        )
     }
 
-    # A claimed collection remains visible even if its Bag contents change.
+    # Claimed collections remain visible.
     player_collection_ids.update(claimed_collections)
 
     return [
@@ -345,11 +390,11 @@ def get_player_collections(collections, progress_data):
 
 def get_progress(collection_id, progress_data):
     """
-    Calculate progress directly from unique owned base Card IDs.
+    Calculate progress from unique owned base Card IDs.
 
     1–5 cards: Ongoing
     6 cards: Completed, reward unclaimed
-    Claimed reward: 7/7
+    Reward claimed: 7/7
     """
 
     (
@@ -400,6 +445,7 @@ def build_album_embeds(page, collections, progress_data):
     header_embed = discord.Embed(
         color=EMBED_COLOR,
     )
+
     header_embed.set_image(url=HEADER_IMAGE)
 
     # 2. COLLECTION INFORMATION EMBED
@@ -443,7 +489,7 @@ def build_album_embeds(page, collections, progress_data):
             f"{count}/{maximum} Cards\n"
         )
 
-    # Status legend
+    # Status legend.
 
     info_embed.description += (
         "\n────────────────────────\n"
@@ -462,6 +508,7 @@ def build_album_embeds(page, collections, progress_data):
     footer_embed = discord.Embed(
         color=EMBED_COLOR,
     )
+
     footer_embed.set_image(url=FOOTER_IMAGE)
 
     return [
@@ -474,7 +521,7 @@ def build_album_embeds(page, collections, progress_data):
 # ── Album refresh ──────────────────────────────────────
 
 def load_player_album(user_id):
-    """Reload collection metadata and player progress together."""
+    """Reload collection metadata and player progress."""
 
     collections = load_collections()
     progress_data = get_player_progress(user_id)
@@ -517,7 +564,8 @@ class AlbumSearchModal(
 
         index = next(
             (
-                i for i, collection in enumerate(collections)
+                i
+                for i, collection in enumerate(collections)
                 if get_collection_id(collection).upper()
                 == searched_id
             ),
@@ -567,7 +615,10 @@ class AlbumView(discord.ui.View):
             (len(self.collections) + PAGE_SIZE - 1) // PAGE_SIZE,
         )
 
-        self.page = max(0, min(self.page, total_pages - 1))
+        self.page = max(
+            0,
+            min(self.page, total_pages - 1),
+        )
 
         self.previous_button.disabled = self.page <= 0
         self.next_button.disabled = self.page >= total_pages - 1
