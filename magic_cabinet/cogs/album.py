@@ -489,16 +489,7 @@ def build_album_embeds(page, collections, progress_data):
             f"{count}/{maximum} Cards\n"
         )
 
-    # Status legend.
-
-    info_embed.description += (
-        "\n────────────────────────\n"
-        f"{ONGOING} Ongoing\n"
-        f"{UNCLAIMED} Completed · Reward Unclaimed\n"
-        f"{CLAIMED} Completed · Reward Claimed\n"
-        "\n╰─────── ⋆⋅☆⋅⋆ ───────╯"
-    )
-
+    
     info_embed.set_footer(
         text=f"Page {page + 1} / {total_pages}"
     )
