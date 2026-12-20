@@ -28,17 +28,17 @@ DAILY_GLIMMERS = 1000
 DAILY_COOLDOWN = 24 * 60 * 60
 
 HEADER_URL = (
-    "https://raw.githubusercontent.com/"
-    "shibu246800/Yeosang-s-magic-cabinet-/"
-    "refs/heads/main/magic_cabinet/cogs/profile/"
-    "Untitled13_20261005080545.jpg"
+    "https://raw.githubusercontent.com/shibu246800/"
+    "Yeosang-s-magic-cabinet-/refs/heads/main/"
+    "magic_cabinet/cogs/profile/"
+    "file_0000000081048211a9cc097ee42be5d3.png"
 )
 
 DIVIDER_URL = (
-    "https://raw.githubusercontent.com/"
-    "shibu246800/Yeosang-s-magic-cabinet-/"
-    "refs/heads/main/magic_cabinet/cogs/profile/"
-    "Untitled14_20261003173415.jpg"
+    "https://raw.githubusercontent.com/shibu246800/"
+    "Yeosang-s-magic-cabinet-/refs/heads/main/"
+    "magic_cabinet/cogs/profile/"
+    "Untitled4_20261219174501.png"
 )
 
 BOOSTERS = [
@@ -399,7 +399,6 @@ class Daily(commands.Cog):
 
                 await interaction.followup.send(
                     embed=embed,
-                    ephemeral=True,
                 )
                 return
 
@@ -447,7 +446,6 @@ class Daily(commands.Cog):
 
                     await interaction.followup.send(
                         embed=embed,
-                        ephemeral=True,
                     )
                     return
 
@@ -472,7 +470,6 @@ class Daily(commands.Cog):
 
             await interaction.followup.send(
                 "The Cabinet couldn't process your daily rewards. Please try again later.",
-                ephemeral=True,
             )
             return
 
