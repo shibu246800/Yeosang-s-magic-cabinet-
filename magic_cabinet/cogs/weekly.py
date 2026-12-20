@@ -12,6 +12,23 @@ from magic_cabinet.database import get_connection
 from magic_cabinet.weekly_tracker import save_weekly_channel
 
 
+EMBED_COLOR = discord.Color.from_str("#4E0017")
+
+HEADER_URL = (
+    "https://raw.githubusercontent.com/shibu246800/"
+    "Yeosang-s-magic-cabinet-/refs/heads/main/"
+    "magic_cabinet/cogs/profile/"
+    "file_00000000547081fab003ef4454847adc.png"
+)
+
+FOOTER_URL = (
+    "https://raw.githubusercontent.com/shibu246800/"
+    "Yeosang-s-magic-cabinet-/refs/heads/main/"
+    "magic_cabinet/cogs/profile/"
+    "Untitled4_20261219174501.png"
+)
+
+
 WEEKLY_TASKS = {
     "drops": {
         "name": "Join Drops",
@@ -147,6 +164,7 @@ def get_weekly_display_data(user_id):
 
 
 class Weekly(commands.Cog):
+
     def __init__(self, bot):
         self.bot = bot
 
@@ -157,7 +175,7 @@ class Weekly(commands.Cog):
     async def weekly(self, interaction: discord.Interaction):
         user_id = interaction.user.id
 
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await interaction.response.defer(thinking=True)
 
         try:
             task_data, progress = await asyncio.to_thread(
@@ -171,7 +189,7 @@ class Weekly(commands.Cog):
                     "Complete your challenges to earn Glimmers "
                     "and unlock the grand reward."
                 ),
-                color=discord.Color.from_str("#4E0017"),
+                color=EMBED_COLOR,
             )
 
             for task_id, task in task_data.items():
@@ -214,7 +232,19 @@ class Weekly(commands.Cog):
                 text="A new weekly set begins on Monday (UTC)."
             )
 
-            await interaction.edit_original_response(embed=embed)
+            header_embed = discord.Embed(color=EMBED_COLOR)
+            header_embed.set_image(url=HEADER_URL)
+
+            footer_embed = discord.Embed(color=EMBED_COLOR)
+            footer_embed.set_image(url=FOOTER_URL)
+
+            await interaction.edit_original_response(
+                embeds=[
+                    header_embed,
+                    embed,
+                    footer_embed,
+                ]
+            )
 
             try:
                 await asyncio.to_thread(
@@ -228,8 +258,11 @@ class Weekly(commands.Cog):
 
         except Exception:
             await interaction.edit_original_response(
-                content="Something went wrong while loading your weekly challenges. Please try again.",
-                embed=None,
+                content=(
+                    "Something went wrong while loading your "
+                    "weekly challenges. Please try again."
+                ),
+                embeds=[],
             )
 
 
