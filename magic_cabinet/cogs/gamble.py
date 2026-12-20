@@ -702,98 +702,106 @@ class DemandModal(discord.ui.Modal, title="The Gambler — Your Demands"):
         self.sunflare_available = sunflare_available
 
     async def on_submit(self, interaction: discord.Interaction):
+        # Acknowledge the modal immediately. Database work and inventory
+        # revalidation happen after the interaction has been deferred.
+        await interaction.response.defer(ephemeral=False, thinking=True)
+
         if interaction.user.id != self.user_id:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "These negotiations belong to another player.", ephemeral=True
             )
             return
 
-        raw = str(self.demanded_glimmers.value).strip().replace(",", "")
+        raw = str(self.demanded_glimmers.value).strip().replace(",", "").replace(" ", "")
         if not raw.isdigit():
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "Please enter a whole number of Glimmers.", ephemeral=True
             )
             return
 
         demand = int(raw)
         if demand <= 0 or demand > 2_000_000_000:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "Enter an amount between 1 and 2,000,000,000 Glimmers.",
                 ephemeral=True,
             )
             return
 
-        # Preserve the guaranteed minimum card values. The Gambler may still
-        # reject a demand that is higher than the amount he is willing to pay.
         if demand < self.base:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"Your demand must be at least the guaranteed card value of "
                 f"**{self.base:,} {GLIMMER}**.",
                 ephemeral=True,
             )
             return
 
-        mood = await asyncio.to_thread(_get_mood, self.guild_id)
-        maximum_acceptable = int(self.base * 1.25)
-
-        if demand > maximum_acceptable:
-            embed = discord.Embed(
-                title="🎩 The Gambler Refuses",
-                description=(
-                    "*The Gambler studies your demand, then slowly shakes his head.*\n\n"
-                    f"**Your demand:** {demand:,} {GLIMMER}\n"
-                    f"**His limit:** {maximum_acceptable:,} {GLIMMER}\n\n"
-                    "“Goodness. I admire your confidence, but I am not made of money. "
-                    "No deal.”\n\n"
-                    "Your cards and Glimmers remain untouched."
-                ),
-                color=COLOR,
-            )
-            _apply_sticker(embed, "rejected", mood)
-            await interaction.response.send_message(embed=embed, ephemeral=False)
-            return
-
-        # Revalidate inventory before presenting an acceptance. The actual sale
-        # is revalidated again transactionally when the player accepts.
         try:
+            mood = await asyncio.to_thread(_get_mood, self.guild_id)
+            maximum_acceptable = int(self.base * 1.25)
+
+            if demand > maximum_acceptable:
+                embed = discord.Embed(
+                    title="🎩 The Gambler Refuses",
+                    description=(
+                        "*The Gambler studies your demand, then slowly shakes his head.*\\n\\n"
+                        f"**Your demand:** {demand:,} {GLIMMER}\\n"
+                        f"**His limit:** {maximum_acceptable:,} {GLIMMER}\\n\\n"
+                        "“Goodness. I admire your confidence, but I am not made of money. "
+                        "No deal.”\\n\\n"
+                        "Your cards and Glimmers remain untouched."
+                    ),
+                    color=COLOR,
+                )
+                _apply_sticker(embed, "rejected", mood)
+                await interaction.followup.send(embed=embed, ephemeral=False)
+                return
+
+            # Revalidate inventory before presenting the agreement. The sale
+            # is checked once more inside the final transaction on acceptance.
             await asyncio.to_thread(
                 _validate_sale, self.user_id,
                 Counter({line["card_id"]: line["count"] for line in self.lines}),
             )
-        except ValueError as exc:
+
             embed = discord.Embed(
-                title="🎩 The Gambler Withdraws",
-                description=f"*The Gambler checks your Bag again.*\n\n{exc}",
+                title="🎩 The Gambler Accepts Your Demand",
+                description=(
+                    "*The Gambler taps his fingers against the table, then gives a small nod.*\\n\\n"
+                    f"**Your demand:** {demand:,} {GLIMMER}\\n"
+                    f"**Cards offered:** {sum(line['count'] for line in self.lines)}\\n\\n"
+                    "“Hmph. I suppose I can live with that. We have a deal.”"
+                    "\\n\\nPress **Accept deal** to complete the sale. Your cards will only "
+                    "be removed after you accept."
+                ),
                 color=COLOR,
             )
-            _apply_sticker(embed, "rejected", mood)
-            await interaction.response.send_message(embed=embed, ephemeral=False)
-            return
+            _apply_sticker(embed, "special", mood)
+            view = DemandDecisionView(
+                self.cog, self.guild_id, self.user_id, self.lines,
+                demand, self.sunflare_available,
+            )
+            message = await interaction.followup.send(
+                embed=embed, view=view, ephemeral=False, wait=True
+            )
+            view.message = message
 
-        embed = discord.Embed(
-            title="🎩 The Gambler Considers Your Demands",
-            description=(
-                "*The Gambler taps his fingers against the table, then gives a small nod.*\n\n"
-                f"**Your demand:** {demand:,} {GLIMMER}\n"
-                f"**Cards offered:** {sum(line['count'] for line in self.lines)}\n\n"
-                "“Hmph. I suppose I can live with that. We have a deal.”"
-                "\n\nPress **Accept deal** to complete the sale. Your cards will only "
-                "be removed after you accept."
-            ),
-            color=COLOR,
-        )
-        _apply_sticker(embed, "special", mood)
-        view = DemandDecisionView(
-            self.cog, self.guild_id, self.user_id, self.lines,
-            demand, self.sunflare_available,
-        )
-        await interaction.response.send_message(
-            embed=embed, view=view, ephemeral=False
-        )
-        try:
-            view.message = await interaction.original_response()
-        except (discord.NotFound, discord.HTTPException):
-            pass
+        except ValueError as exc:
+            # Inventory/ownership problems are Gambler-facing responses,
+            # therefore public, not private command errors.
+            embed = discord.Embed(
+                title="🎩 The Gambler Withdraws",
+                description=f"*The Gambler checks your Bag again.*\\n\\n{exc}",
+                color=COLOR,
+            )
+            _apply_sticker(embed, "rejected", 50)
+            await interaction.followup.send(embed=embed, ephemeral=False)
+        except Exception:
+            log.exception("Player-demand modal submission failed")
+            await interaction.followup.send(
+                "The Gambler couldn't finish checking your demand. Please try again.",
+                ephemeral=True,
+            )
+
 
 
 class DemandDecisionView(SaleView):
