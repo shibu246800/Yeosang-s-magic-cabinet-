@@ -1,15 +1,28 @@
+"""Yeosang's Magic Cabinet — Collection Management.
 
-"""Yeosang's Magic Cabinet — Collection Management."""
+Revised collection browser:
+- Six collections per page.
+- Natural numeric collection ordering.
+- EVENT collections are visible only in the Event category.
+- Collection covers are automatically stored in the existing Supabase bucket.
+- Existing Discord-hosted cover URLs remain readable when still valid.
+- Image downloads and database reads run outside the event loop.
+- Image and rendered-board caches reduce repeated work.
+"""
 
 import asyncio
 import io
 import json
 import math
-import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+import os
+import re
+import threading
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote, urlparse
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -25,12 +38,17 @@ from magic_cabinet.database import get_connection
 EMBED_COLOR = 0x4E0017
 OWNER_ID = 986907099617452032
 
-PAGE_SIZE = 9
+PAGE_SIZE = 6
 CARD_WIDTH = 832
 CARD_HEIGHT = 1247
-GALLERY_BG = "white"
+GALLERY_BG = "#FFFFFF"
 
 VAULTS = ("BB", "GG", "BG", "EVENT")
+VAULT_ORDER = {"BB": 0, "GG": 1, "BG": 2, "EVENT": 3}
+
+BUCKET_NAME = "magic-cabinet-cards"
+MAX_COVER_SIZE = 10 * 1024 * 1024
+IMAGE_TIMEOUT = aiohttp.ClientTimeout(total=12, connect=5, sock_read=8)
 
 HEADER_URL = (
     "https://raw.githubusercontent.com/shibu246800/"
@@ -38,7 +56,6 @@ HEADER_URL = (
     "magic_cabinet/cogs/profile/"
     "Untitled13_20261005205021.jpg"
 )
-
 DIVIDER_URL = (
     "https://raw.githubusercontent.com/shibu246800/"
     "Yeosang-s-magic-cabinet-/refs/heads/main/"
@@ -52,13 +69,12 @@ DATA_FILE = (
     / "collections.json"
 )
 
-_IMAGE_CACHE = {}
-_COLLECTION_BOARD_CACHE = {}
-
-_IMAGE_EXECUTOR = ThreadPoolExecutor(
-    max_workers=8,
-    thread_name_prefix="cabinet-image",
-)
+# Bounded caches. The lock protects access from concurrent executor threads.
+_IMAGE_CACHE = OrderedDict()
+_COLLECTION_BOARD_CACHE = OrderedDict()
+_CACHE_LOCK = threading.RLock()
+_IMAGE_CACHE_LIMIT = 180
+_BOARD_CACHE_LIMIT = 48
 
 
 # ============================================================
@@ -66,8 +82,6 @@ _IMAGE_EXECUTOR = ThreadPoolExecutor(
 # ============================================================
 
 async def is_bot_owner(interaction: discord.Interaction) -> bool:
-    """Only the configured Discord account can manage collections."""
-
     if interaction.user.id != OWNER_ID:
         if not interaction.response.is_done():
             await interaction.response.send_message(
@@ -75,7 +89,6 @@ async def is_bot_owner(interaction: discord.Interaction) -> bool:
                 ephemeral=True,
             )
         return False
-
     return True
 
 
@@ -88,21 +101,99 @@ from magic_cabinet.data.rare import CARDS as RARE_CARDS
 from magic_cabinet.data.epic import CARDS as EPIC_CARDS
 from magic_cabinet.data.limited import CARDS as LIMITED_CARDS
 
-LEGACY_CARDS = (
-    NORMAL_CARDS
-    + RARE_CARDS
-    + EPIC_CARDS
-    + LIMITED_CARDS
-)
+LEGACY_CARDS = NORMAL_CARDS + RARE_CARDS + EPIC_CARDS + LIMITED_CARDS
 
 
 # ============================================================
-# DATABASE HELPERS
+# SUPABASE COVER STORAGE
+# ============================================================
+
+def get_supabase_config():
+    supabase_url = os.getenv("SUPABASE_URL")
+    service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+    if not supabase_url or not service_key:
+        raise RuntimeError("Supabase environment variables are missing.")
+    return supabase_url.rstrip("/"), service_key
+
+
+def make_cover_public_url(object_path: str) -> str:
+    supabase_url, _ = get_supabase_config()
+    return (
+        f"{supabase_url}/storage/v1/object/public/"
+        f"{BUCKET_NAME}/{quote(object_path, safe='/')}"
+    )
+
+
+def validate_cover_bytes(data: bytes) -> str:
+    if not data or len(data) > MAX_COVER_SIZE:
+        raise ValueError("Cover image must be non-empty and 10 MB or smaller.")
+    try:
+        image = Image.open(io.BytesIO(data))
+        image.verify()
+        image = Image.open(io.BytesIO(data))
+        fmt = (image.format or "").upper()
+    except Exception as error:
+        raise ValueError("The uploaded cover is not a valid image.") from error
+
+    extensions = {
+        "JPEG": ("jpg", "image/jpeg"),
+        "PNG": ("png", "image/png"),
+        "WEBP": ("webp", "image/webp"),
+        "GIF": ("gif", "image/gif"),
+    }
+    if fmt not in extensions:
+        raise ValueError("Use a JPEG, PNG, WEBP or GIF cover image.")
+    extension, mime = extensions[fmt]
+    return extension, mime
+
+
+async def upload_cover_to_supabase(
+    attachment: discord.Attachment,
+    collection_id: str,
+    vault: str,
+) -> str:
+    """Upload a cover selected from Discord directly to the existing bucket."""
+    if attachment.size > MAX_COVER_SIZE:
+        raise ValueError("Cover image must be 10 MB or smaller.")
+
+    data = await attachment.read()
+    extension, content_type = validate_cover_bytes(data)
+    supabase_url, service_key = get_supabase_config()
+
+    # Stable path + upsert means editing a cover replaces the previous cover.
+    object_path = f"COVERS/{vault}/{collection_id}/cover.{extension}"
+    encoded_path = quote(object_path, safe="/")
+    upload_url = (
+        f"{supabase_url}/storage/v1/object/"
+        f"{BUCKET_NAME}/{encoded_path}"
+    )
+    headers = {
+        "Authorization": f"Bearer {service_key}",
+        "apikey": service_key,
+        "Content-Type": content_type,
+        "x-upsert": "true",
+        "Cache-Control": "3600",
+    }
+
+    async with aiohttp.ClientSession(timeout=IMAGE_TIMEOUT) as session:
+        async with session.post(upload_url, data=data, headers=headers) as response:
+            if response.status not in (200, 201):
+                detail = (await response.text())[:500]
+                raise RuntimeError(
+                    f"Supabase cover upload failed ({response.status}): {detail}"
+                )
+
+    # A query version prevents a stale CDN/browser copy after a cover edit.
+    clear_image_caches()
+    return f"{make_cover_public_url(object_path)}?v={int(datetime.now(timezone.utc).timestamp())}"
+
+
+# ============================================================
+# DATABASE + COLLECTION DATA
 # ============================================================
 
 def get_database_collection(collection_id):
     collection_id = str(collection_id).strip().upper()
-
     with get_connection() as connection:
         return connection.execute(
             """
@@ -116,27 +207,22 @@ def get_database_collection(collection_id):
 
 
 def get_database_card_count(collection_id):
-    collection_id = str(collection_id).strip().upper()
-
     with get_connection() as connection:
         row = connection.execute(
             """
-            SELECT COUNT(*) AS total
-            FROM cards
+            SELECT COUNT(*) AS total FROM cards
             WHERE UPPER(collection_id) = ?
             """,
-            (collection_id,),
+            (str(collection_id).strip().upper(),),
         ).fetchone()
-
     return int(row["total"] or 0)
 
 
 def get_legacy_card_count(collection_id):
+    target = str(collection_id).strip().upper()
     return sum(
-        1
-        for card in LEGACY_CARDS
-        if str(card.get("collection_id", "")).upper()
-        == str(collection_id).upper()
+        1 for card in LEGACY_CARDS
+        if str(card.get("collection_id", "")).upper() == target
     )
 
 
@@ -147,25 +233,32 @@ def collection_exists(collection_id):
     )
 
 
-# ============================================================
-# COLLECTION DATA
-# ============================================================
-
 def load_legacy_collections():
     if not DATA_FILE.exists():
         return []
-
     try:
         with DATA_FILE.open("r", encoding="utf-8") as file:
             data = json.load(file)
-
         if isinstance(data, dict):
             data = data.get("collections", [])
-
         return data if isinstance(data, list) else []
-
     except (OSError, json.JSONDecodeError, TypeError):
         return []
+
+
+def natural_id_key(value):
+    """Split IDs into text and numeric parts: BB_2 sorts before BB_10."""
+    parts = re.split(r"(\d+)", str(value or "").strip().casefold())
+    return tuple((1, int(part)) if part.isdigit() else (0, part) for part in parts)
+
+
+def collection_sort_key(item):
+    vault = str(item.get("vault") or "BB").upper()
+    return (
+        VAULT_ORDER.get(vault, 99),
+        natural_id_key(item.get("id", "")),
+        str(item.get("name", "")).casefold(),
+    )
 
 
 def load_database_collections():
@@ -175,7 +268,6 @@ def load_database_collections():
             SELECT collection_id, name, vault, series,
                    cover_url, event_details
             FROM collections
-            ORDER BY collection_id
             """
         ).fetchall()
 
@@ -183,7 +275,7 @@ def load_database_collections():
         {
             "id": row["collection_id"],
             "name": row["name"],
-            "vault": row["vault"],
+            "vault": str(row["vault"] or "").upper(),
             "series": row["series"],
             "cover": row["cover_url"],
             "event_details": row["event_details"],
@@ -195,50 +287,36 @@ def load_database_collections():
 
 def load_collections():
     legacy = load_legacy_collections()
-
     try:
         database_collections = load_database_collections()
     except Exception as error:
         print(f"[COLLECTION] Database read error: {error!r}")
         database_collections = []
 
-    combined = {
-        str(item.get("id", "")).upper(): item
-        for item in legacy
-        if item.get("id")
-    }
+    combined = {}
+    for item in legacy:
+        if item.get("id"):
+            normalized = dict(item)
+            normalized["vault"] = str(normalized.get("vault") or "BB").upper()
+            combined[str(item["id"]).strip().upper()] = normalized
 
-    # Database records take priority over JSON records.
+    # Turso is authoritative for records that exist in the database.
     for item in database_collections:
-        combined[str(item["id"]).upper()] = item
+        combined[str(item["id"]).strip().upper()] = item
 
-    return sorted(
-        combined.values(),
-        key=lambda item: (
-            VAULTS.index(item.get("vault", "BB"))
-            if item.get("vault") in VAULTS else 99,
-            str(item.get("id", "")),
-        ),
-    )
+    return sorted(combined.values(), key=collection_sort_key)
 
 
 def get_collection(collection_id):
-    collection_id = str(collection_id).strip().upper()
-
+    target = str(collection_id).strip().upper()
     for collection in load_collections():
-        if str(collection.get("id", "")).upper() == collection_id:
+        if str(collection.get("id", "")).strip().upper() == target:
             return collection
-
     return None
 
 
-# ============================================================
-# CARD DATA
-# ============================================================
-
 def get_collection_cards(collection_id):
-    collection_id = str(collection_id).strip()
-
+    target = str(collection_id).strip().upper()
     cards = [
         {
             **card,
@@ -246,31 +324,26 @@ def get_collection_cards(collection_id):
             "stars": card.get("stars"),
         }
         for card in LEGACY_CARDS
-        if str(card.get("collection_id", "")).upper()
-        == collection_id.upper()
+        if str(card.get("collection_id", "")).upper() == target
     ]
 
     try:
         with get_connection() as connection:
             rows = connection.execute(
                 """
-                SELECT card_id, collection_id, rarity,
-                       vault, image_url
+                SELECT card_id, collection_id, rarity, vault, image_url
                 FROM cards
                 WHERE UPPER(collection_id) = ?
                 ORDER BY card_id
                 """,
-                (collection_id.upper(),),
+                (target,),
             ).fetchall()
 
-        existing_ids = {str(card["id"]) for card in cards}
-
+        existing_ids = {str(card.get("id")) for card in cards}
         for row in rows:
             card_id = str(row["card_id"])
-
             if card_id in existing_ids:
                 continue
-
             cards.append({
                 "id": int(row["card_id"]),
                 "collection_id": row["collection_id"],
@@ -278,239 +351,199 @@ def get_collection_cards(collection_id):
                 "image": row["image_url"],
                 "vault": row["vault"],
             })
-
     except Exception as error:
         print(f"[COLLECTION] Card database error: {error!r}")
 
-    return sorted(
-        cards,
-        key=lambda card: int(card.get("id", 0)),
-    )
+    return sorted(cards, key=lambda card: int(card.get("id", 0)))
 
 
 def get_owned_card_ids(user_id):
     with get_connection() as connection:
         rows = connection.execute(
             """
-            SELECT card_id
-            FROM bag
-            WHERE user_id = ?
-              AND quantity > 0
+            SELECT card_id FROM bag
+            WHERE user_id = ? AND quantity > 0
             """,
             (user_id,),
         ).fetchall()
-
     return {str(row["card_id"]) for row in rows}
 
 
 def get_collection_status(collection_id, owned_ids):
     cards = get_collection_cards(collection_id)
-
     if not cards:
         return "Unattended", 0
 
-    owned_ids = {str(card_id) for card_id in owned_ids}
-
-    owned_count = sum(
-        1 for card in cards
-        if str(card.get("id")) in owned_ids
-    )
-
-    if owned_count == 0:
+    owned = {str(value) for value in owned_ids}
+    count = sum(1 for card in cards if str(card.get("id")) in owned)
+    if count == 0:
         return "Unattended", 0
-
-    if owned_count < 6:
-        return "Ongoing", owned_count
-
-    return "Completed", owned_count
+    if count < 6:
+        return "Ongoing", count
+    return "Completed", count
 
 
 def status_emoji(status):
-    if status == "Completed":
-        return "🟢"
-    if status == "Ongoing":
-        return "🟡"
-    return "⚪"
+    return {"Completed": "🟢", "Ongoing": "🟡"}.get(status, "⚪")
 
 
 def filtered_collections(vault=None, status=None, owned_ids=None):
     result = load_collections()
 
-    if vault:
-        result = [
-            item for item in result
-            if item.get("vault") == vault
-        ]
+    # The default page shows regular vault collections only.
+    # EVENT entries are exclusively available from the Event button.
+    if vault == "EVENT":
+        result = [item for item in result if item.get("vault") == "EVENT"]
+    elif vault in ("BB", "GG", "BG"):
+        result = [item for item in result if item.get("vault") == vault]
+    else:
+        result = [item for item in result if item.get("vault") in ("BB", "GG", "BG")]
 
     if status:
         owned_ids = owned_ids or set()
-
         result = [
             item for item in result
-            if get_collection_status(
-                item.get("id"),
-                owned_ids,
-            )[0] == status
+            if get_collection_status(item.get("id"), owned_ids)[0] == status
         ]
-
     return result
 
 
 def clear_image_caches():
-    _COLLECTION_BOARD_CACHE.clear()
+    with _CACHE_LOCK:
+        _IMAGE_CACHE.clear()
+        _COLLECTION_BOARD_CACHE.clear()
 
 
 # ============================================================
-# IMAGE LOADING
+# IMAGE LOADING + CACHE
 # ============================================================
 
 def _download_image(url):
     if not url:
         return None
 
-    if url in _IMAGE_CACHE:
-        return _IMAGE_CACHE[url].copy()
+    with _CACHE_LOCK:
+        cached = _IMAGE_CACHE.get(url)
+        if cached is not None:
+            _IMAGE_CACHE.move_to_end(url)
+            return cached.copy()
 
     try:
-        request = urllib.request.Request(
+        request = __import__("urllib.request", fromlist=["Request"]).Request(
             url,
             headers={"User-Agent": "Yeosang-Magic-Cabinet/1.0"},
         )
+        with __import__("urllib.request", fromlist=["urlopen"]).urlopen(
+            request, timeout=8
+        ) as response:
+            data = response.read(15 * 1024 * 1024 + 1)
 
-        with urllib.request.urlopen(request, timeout=8) as response:
-            data = response.read()
+        if len(data) > 15 * 1024 * 1024:
+            raise ValueError("Image exceeds 15 MB download limit.")
 
-        image = Image.open(
-            io.BytesIO(data)
-        ).convert("RGB")
-
-        _IMAGE_CACHE[url] = image.copy()
+        image = Image.open(io.BytesIO(data)).convert("RGB")
+        with _CACHE_LOCK:
+            _IMAGE_CACHE[url] = image.copy()
+            _IMAGE_CACHE.move_to_end(url)
+            while len(_IMAGE_CACHE) > _IMAGE_CACHE_LIMIT:
+                _IMAGE_CACHE.popitem(last=False)
         return image
-
     except Exception as error:
-        print(f"[COLLECTION IMAGE] Could not load {url}: {error}")
+        print(f"[COLLECTION IMAGE] Could not load image: {url} ({error!r})")
         return None
 
 
 async def get_image(url):
-    loop = asyncio.get_running_loop()
+    if not url:
+        return None
+    with _CACHE_LOCK:
+        cached = _IMAGE_CACHE.get(url)
+        if cached is not None:
+            _IMAGE_CACHE.move_to_end(url)
+            return cached.copy()
+    return await asyncio.to_thread(_download_image, url)
 
-    return await loop.run_in_executor(
-        _IMAGE_EXECUTOR,
-        _download_image,
-        url,
+
+# ============================================================
+# GALLERY RENDERING
+# ============================================================
+
+def _placeholder_cover(collection, size):
+    image = Image.new("RGB", size, "#F1E9EB")
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((8, 8, size[0] - 8, size[1] - 8), outline="#4E0017", width=5)
+    draw.text(
+        (size[0] // 2, size[1] // 2),
+        "COVER\nUNAVAILABLE",
+        fill="#4E0017",
+        anchor="mm",
+        align="center",
     )
+    return image
 
-
-# ============================================================
-# GALLERY
-# ============================================================
 
 def _build_gallery_sync(collections):
     if not collections:
-        image = Image.new("RGB", (1200, 600), GALLERY_BG)
-        draw = ImageDraw.Draw(image)
-
-        draw.text(
-            (600, 300),
-            "No collections found.",
-            fill="#4E0017",
-            anchor="mm",
+        canvas = Image.new("RGB", (1200, 500), GALLERY_BG)
+        ImageDraw.Draw(canvas).text(
+            (600, 250), "No collections found.", fill="#4E0017", anchor="mm"
         )
-
         output = io.BytesIO()
-        image.save(output, format="PNG")
-        output.seek(0)
+        canvas.save(output, format="PNG", compress_level=2)
         return output.getvalue()
 
     count = len(collections)
-
-    columns = 1 if count == 1 else 2 if count <= 4 else 3
+    columns = 2
     rows = math.ceil(count / columns)
-
-    cell_width = 850
-    cell_height = 650
-    padding = 45
-    gap = 30
-
-    width = (
-        padding * 2
-        + columns * cell_width
-        + (columns - 1) * gap
-    )
-
-    height = (
-        padding * 2
-        + rows * cell_height
-        + (rows - 1) * gap
-    )
-
+    cell_width, cell_height = 850, 650
+    padding, gap = 35, 24
+    width = padding * 2 + columns * cell_width + gap
+    height = padding * 2 + rows * cell_height + (rows - 1) * gap
     canvas = Image.new("RGB", (width, height), GALLERY_BG)
+    draw = ImageDraw.Draw(canvas)
 
     for index, collection in enumerate(collections):
-        cover = _download_image(collection.get("cover"))
-
-        if cover is None:
-            continue
-
-        cover.thumbnail(
-            (cell_width - 20, cell_height - 20),
-            Image.Resampling.LANCZOS,
-        )
-
         x = padding + (index % columns) * (cell_width + gap)
         y = padding + (index // columns) * (cell_height + gap)
+        target_size = (cell_width - 24, cell_height - 24)
+        cover = _download_image(collection.get("cover"))
+        if cover is None:
+            cover = _placeholder_cover(collection, target_size)
+        else:
+            cover = ImageOps.contain(
+                cover, target_size, method=Image.Resampling.LANCZOS
+            )
 
-        paste_x = x + (cell_width - cover.width) // 2
-        paste_y = y + (cell_height - cover.height) // 2
-
-        canvas.paste(cover, (paste_x, paste_y))
+        px = x + (cell_width - cover.width) // 2
+        py = y + (cell_height - cover.height) // 2
+        canvas.paste(cover, (px, py))
 
     output = io.BytesIO()
-    canvas.save(output, format="PNG", optimize=True)
-    output.seek(0)
-
+    canvas.save(output, format="PNG", compress_level=2)
     return output.getvalue()
 
 
 async def build_gallery(collections):
-    loop = asyncio.get_running_loop()
-
-    urls = [
-        item.get("cover")
-        for item in collections
-        if item.get("cover")
-    ]
-
-    await asyncio.gather(
-        *(get_image(url) for url in urls)
-    )
-
-    return await loop.run_in_executor(
-        _IMAGE_EXECUTOR,
-        _build_gallery_sync,
-        collections,
-    )
+    # Warm all covers concurrently before the CPU-only composition step.
+    urls = list(dict.fromkeys(
+        item.get("cover") for item in collections if item.get("cover")
+    ))
+    if urls:
+        await asyncio.gather(*(get_image(url) for url in urls))
+    return await asyncio.to_thread(_build_gallery_sync, collections)
 
 
 # ============================================================
 # COLLECTION BOARD
 # ============================================================
 
-def _build_collection_board_sync(collection, owned_ids):
+def _build_collection_board_sync(collection, cards, owned_ids):
     collection_id = collection.get("id")
-    cards = get_collection_cards(collection_id)
-    owned_ids = {str(card_id) for card_id in owned_ids}
+    owned = {str(value) for value in owned_ids}
 
     canvas_width = CARD_WIDTH * 3 + 80
     canvas_height = CARD_HEIGHT * 3 + 160
-
-    canvas = Image.new(
-        "RGB",
-        (canvas_width, canvas_height),
-        "white",
-    )
-
+    canvas = Image.new("RGB", (canvas_width, canvas_height), "white")
     draw = ImageDraw.Draw(canvas)
 
     for index in range(6):
@@ -520,33 +553,24 @@ def _build_collection_board_sync(collection, owned_ids):
         if index < len(cards):
             card = cards[index]
             card_id = str(card.get("id"))
-
             image = _download_image(card.get("image"))
-
             if image is None:
-                print(
-                    f"[COLLECTION BOARD] Missing image for "
-                    f"collection={collection_id}, card={card_id}, "
-                    f"url={card.get('image')}"
+                image = Image.new("RGB", (CARD_WIDTH, CARD_HEIGHT), "#DDDDDD")
+                ImageDraw.Draw(image).text(
+                    (CARD_WIDTH // 2, CARD_HEIGHT // 2),
+                    "ARTWORK\nUNAVAILABLE",
+                    fill="#4E0017",
+                    anchor="mm",
+                    align="center",
                 )
-
-                image = Image.new(
-                    "RGB",
-                    (CARD_WIDTH, CARD_HEIGHT),
-                    "#DDDDDD",
-                )
-
             image = ImageOps.fit(
                 image,
                 (CARD_WIDTH, CARD_HEIGHT),
                 method=Image.Resampling.LANCZOS,
             )
-
-            if card_id not in owned_ids:
+            if card_id not in owned:
                 image = ImageOps.grayscale(image).convert("RGB")
-
             canvas.paste(image, (x, y))
-
         else:
             draw.rectangle(
                 (x, y, x + CARD_WIDTH, y + CARD_HEIGHT),
@@ -557,39 +581,24 @@ def _build_collection_board_sync(collection, owned_ids):
 
     legendary_x = (canvas_width - CARD_WIDTH) // 2
     legendary_y = 20 + 2 * (CARD_HEIGHT + 20)
-
     draw.rectangle(
         (
-            legendary_x,
-            legendary_y,
-            legendary_x + CARD_WIDTH,
-            legendary_y + CARD_HEIGHT,
+            legendary_x, legendary_y,
+            legendary_x + CARD_WIDTH, legendary_y + CARD_HEIGHT,
         ),
         fill="#111111",
         outline="#4E0017",
         width=8,
     )
-
     draw.text(
-        (
-            legendary_x + CARD_WIDTH // 2,
-            legendary_y + CARD_HEIGHT // 2,
-        ),
+        (legendary_x + CARD_WIDTH // 2, legendary_y + CARD_HEIGHT // 2),
         "LEGENDARY",
         fill="#D4AF37",
         anchor="mm",
     )
 
-    label = (
-        f"{collection.get('id')}  •  "
-        f"{collection.get('name', 'Unknown Collection')}"
-    )
-
-    draw.rectangle(
-        (0, canvas_height - 80, canvas_width, canvas_height),
-        fill="white",
-    )
-
+    label = f"{collection.get('id')}  •  {collection.get('name', 'Unknown Collection')}"
+    draw.rectangle((0, canvas_height - 80, canvas_width, canvas_height), fill="white")
     draw.text(
         (canvas_width // 2, canvas_height - 40),
         label,
@@ -598,71 +607,51 @@ def _build_collection_board_sync(collection, owned_ids):
     )
 
     output = io.BytesIO()
-    canvas.save(output, format="PNG", optimize=True)
-    output.seek(0)
-
+    canvas.save(output, format="PNG", compress_level=2)
     return output.getvalue()
 
 
 async def build_collection_board(collection, owned_ids):
     collection_id = str(collection.get("id"))
-    owned_ids = {str(card_id) for card_id in owned_ids}
+    cards = await asyncio.to_thread(get_collection_cards, collection_id)
+    owned = {str(value) for value in owned_ids}
 
-    # Always fetch the latest database card records.
-    cards = get_collection_cards(collection_id)
-
-    # Include the current card records in the cache key.
-    # Adding or editing a card therefore creates a new board.
-    cards_signature = tuple(
-        (
-            str(card.get("id")),
-            str(card.get("image")),
-            str(card.get("stars")),
-        )
+    signature = tuple(
+        (str(card.get("id")), str(card.get("image")), str(card.get("stars")))
         for card in cards
     )
+    cache_key = (collection_id, tuple(sorted(owned)), signature)
 
-    cache_key = (
-        collection_id,
-        tuple(sorted(owned_ids)),
-        cards_signature,
+    with _CACHE_LOCK:
+        cached = _COLLECTION_BOARD_CACHE.get(cache_key)
+        if cached is not None:
+            _COLLECTION_BOARD_CACHE.move_to_end(cache_key)
+            return cached
+
+    urls = list(dict.fromkeys(
+        card.get("image") for card in cards if card.get("image")
+    ))
+    if urls:
+        await asyncio.gather(*(get_image(url) for url in urls))
+
+    image_bytes = await asyncio.to_thread(
+        _build_collection_board_sync, collection, cards, owned
     )
 
-    cached = _COLLECTION_BOARD_CACHE.get(cache_key)
-
-    if cached is not None:
-        return cached
-
-    loop = asyncio.get_running_loop()
-
-    urls = [
-        card.get("image")
-        for card in cards
-        if card.get("image")
-    ]
-
-    await asyncio.gather(
-        *(get_image(url) for url in urls)
-    )
-
-    image_bytes = await loop.run_in_executor(
-        _IMAGE_EXECUTOR,
-        _build_collection_board_sync,
-        collection,
-        owned_ids,
-    )
-
-    _COLLECTION_BOARD_CACHE[cache_key] = image_bytes
+    with _CACHE_LOCK:
+        _COLLECTION_BOARD_CACHE[cache_key] = image_bytes
+        _COLLECTION_BOARD_CACHE.move_to_end(cache_key)
+        while len(_COLLECTION_BOARD_CACHE) > _BOARD_CACHE_LIMIT:
+            _COLLECTION_BOARD_CACHE.popitem(last=False)
 
     return image_bytes
 
 
 # ============================================================
-# DELETE CONFIRMATION VIEW
+# DELETE CONFIRMATION
 # ============================================================
 
 class DeleteConfirmationView(discord.ui.View):
-
     def __init__(self, owner_id, collection_id):
         super().__init__(timeout=60)
         self.owner_id = owner_id
@@ -672,138 +661,80 @@ class DeleteConfirmationView(discord.ui.View):
     async def interaction_check(self, interaction):
         if interaction.user.id != self.owner_id:
             await interaction.response.send_message(
-                "This confirmation belongs to the bot owner.",
-                ephemeral=True,
+                "This confirmation belongs to the bot owner.", ephemeral=True
             )
             return False
-
         return True
 
     @discord.ui.button(
-        label="Confirm Delete",
-        emoji="🗑️",
+        label="Confirm Delete", emoji="🗑️",
         style=discord.ButtonStyle.danger,
     )
-    async def confirm(
-        self,
-        interaction: discord.Interaction,
-        button: discord.ui.Button,
-    ):
+    async def confirm(self, interaction, button):
         await interaction.response.defer(ephemeral=True)
-
         try:
             collection_id = str(self.collection_id).strip().upper()
-
             with get_connection() as connection:
                 row = connection.execute(
-                    """
-                    SELECT collection_id
-                    FROM collections
-                    WHERE UPPER(collection_id) = ?
-                    """,
+                    "SELECT collection_id FROM collections WHERE UPPER(collection_id) = ?",
                     (collection_id,),
                 ).fetchone()
-
                 if not row:
+                    await interaction.edit_original_response(
+                        content="Collection not found. Nothing was deleted.", view=None
+                    )
                     self.finished = True
                     self.stop()
-
-                    await interaction.edit_original_response(
-                        content=(
-                            "This collection could not be found in the "
-                            "database. Nothing was deleted."
-                        ),
-                        view=None,
-                    )
                     return
 
                 card_count = connection.execute(
-                    """
-                    SELECT COUNT(*) AS total
-                    FROM cards
-                    WHERE UPPER(collection_id) = ?
-                    """,
+                    "SELECT COUNT(*) AS total FROM cards WHERE UPPER(collection_id) = ?",
                     (collection_id,),
                 ).fetchone()["total"]
 
-                if card_count:
-                    self.finished = True
-                    self.stop()
-
+                if card_count or get_legacy_card_count(collection_id):
                     await interaction.edit_original_response(
                         content=(
-                            "❌ Deletion cancelled. This collection now "
-                            "contains cards. Remove or safely migrate "
-                            "them first."
+                            "❌ Deletion cancelled. This collection contains cards. "
+                            "Remove or safely migrate them first."
                         ),
                         view=None,
                     )
-                    return
-
-                legacy_count = get_legacy_card_count(collection_id)
-
-                if legacy_count:
                     self.finished = True
                     self.stop()
-
-                    await interaction.edit_original_response(
-                        content=(
-                            "❌ Deletion cancelled. This collection has "
-                            "legacy cards registered in the bot."
-                        ),
-                        view=None,
-                    )
                     return
 
                 connection.execute(
-                    """
-                    DELETE FROM collections
-                    WHERE UPPER(collection_id) = ?
-                    """,
+                    "DELETE FROM collections WHERE UPPER(collection_id) = ?",
                     (collection_id,),
                 )
 
             clear_image_caches()
-
             self.finished = True
             self.stop()
-
             await interaction.edit_original_response(
                 content=(
-                    f"🗑️ Collection `{collection_id}` "
-                    "has been deleted.\n"
+                    f"🗑️ Collection `{collection_id}` has been deleted. "
                     "No Supabase images or player inventory were removed."
                 ),
                 view=None,
             )
-
         except Exception as error:
             print(f"[COLLECTION DELETE ERROR] {error!r}")
-
             await interaction.edit_original_response(
-                content=(
-                    "The collection could not be deleted. "
-                    "Check the bot logs."
-                ),
+                content="The collection could not be deleted. Check the bot logs.",
                 view=None,
             )
 
     @discord.ui.button(
-        label="Cancel",
-        emoji="✖️",
+        label="Cancel", emoji="✖️",
         style=discord.ButtonStyle.secondary,
     )
-    async def cancel(
-        self,
-        interaction: discord.Interaction,
-        button: discord.ui.Button,
-    ):
+    async def cancel(self, interaction, button):
         self.finished = True
         self.stop()
-
         await interaction.response.edit_message(
-            content="Deletion cancelled. Your collection is safe.",
-            view=None,
+            content="Deletion cancelled. Your collection is safe.", view=None
         )
 
     async def on_timeout(self):
@@ -816,7 +747,6 @@ class DeleteConfirmationView(discord.ui.View):
 # ============================================================
 
 class Collection(commands.GroupCog, group_name="collection"):
-
     def __init__(self, bot):
         self.bot = bot
 
@@ -836,138 +766,88 @@ class Collection(commands.GroupCog, group_name="collection"):
         cover="Upload the collection cover image.",
         event_details="Optional event name or details.",
     )
-    @app_commands.choices(
-        vault=[
-            app_commands.Choice(name="BB - Velvet Moon", value="BB"),
-            app_commands.Choice(name="GG - Roseglass", value="GG"),
-            app_commands.Choice(name="BG - Golden Thread", value="BG"),
-            app_commands.Choice(name="EVENT - Special Events", value="EVENT"),
-        ]
-    )
+    @app_commands.choices(vault=[
+        app_commands.Choice(name="BB - Velvet Moon", value="BB"),
+        app_commands.Choice(name="GG - Roseglass", value="GG"),
+        app_commands.Choice(name="BG - Golden Thread", value="BG"),
+        app_commands.Choice(name="EVENT - Special Events", value="EVENT"),
+    ])
     @app_commands.check(is_bot_owner)
     async def create(
-        self,
-        interaction: discord.Interaction,
-        collection_id: str,
-        name: str,
-        vault: app_commands.Choice[str],
-        series: str,
-        cover: discord.Attachment,
-        event_details: str | None = None,
+        self, interaction, collection_id: str, name: str,
+        vault: app_commands.Choice[str], series: str,
+        cover: discord.Attachment, event_details: str | None = None,
     ):
         collection_id = collection_id.strip().upper()
-        name = name.strip()
-        series = series.strip()
+        name, series = name.strip(), series.strip()
 
         if not collection_id or not name or not series:
             await interaction.response.send_message(
-                "Collection ID, name and series cannot be empty.",
-                ephemeral=True,
+                "Collection ID, name and series cannot be empty.", ephemeral=True
             )
             return
-
-        if len(collection_id) > 30:
+        if len(collection_id) > 30 or len(name) > 100 or len(series) > 100:
             await interaction.response.send_message(
-                "Collection ID cannot exceed 30 characters.",
+                "Collection ID must be at most 30 characters; name and series at most 100.",
                 ephemeral=True,
             )
             return
-
-        if len(name) > 100 or len(series) > 100:
-            await interaction.response.send_message(
-                "Collection name and series must be 100 characters or fewer.",
-                ephemeral=True,
-            )
-            return
-
         if event_details and len(event_details) > 100:
             await interaction.response.send_message(
-                "Event details must be 100 characters or fewer.",
-                ephemeral=True,
+                "Event details must be 100 characters or fewer.", ephemeral=True
             )
             return
-
-        if not cover.content_type or not cover.content_type.startswith("image/"):
+        if cover.size > MAX_COVER_SIZE:
             await interaction.response.send_message(
-                "Please upload a valid image for the cover.",
-                ephemeral=True,
-            )
-            return
-
-        if cover.size > 10 * 1024 * 1024:
-            await interaction.response.send_message(
-                "The cover image must be 10 MB or smaller.",
-                ephemeral=True,
+                "Cover image must be 10 MB or smaller.", ephemeral=True
             )
             return
 
         await interaction.response.defer(ephemeral=True, thinking=True)
-
         try:
+            existing = await asyncio.to_thread(get_database_collection, collection_id)
+            if existing:
+                await interaction.followup.send(
+                    f"Collection `{collection_id}` already exists.", ephemeral=True
+                )
+                return
+
+            cover_url = await upload_cover_to_supabase(
+                cover, collection_id, vault.value
+            )
+
             with get_connection() as connection:
-                existing = connection.execute(
-                    """
-                    SELECT collection_id
-                    FROM collections
-                    WHERE UPPER(collection_id) = ?
-                    """,
-                    (collection_id,),
-                ).fetchone()
-
-                if existing:
-                    await interaction.followup.send(
-                        f"Collection `{collection_id}` already exists.",
-                        ephemeral=True,
-                    )
-                    return
-
                 connection.execute(
                     """
                     INSERT INTO collections (
                         collection_id, name, vault, series,
                         cover_url, event_details, created_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        collection_id,
-                        name,
-                        vault.value,
-                        series,
-                        cover.url,
+                        collection_id, name, vault.value, series, cover_url,
                         event_details.strip() if event_details else None,
                         datetime.now(timezone.utc).isoformat(),
                     ),
                 )
 
             clear_image_caches()
-
             embed = discord.Embed(
                 title="✦ Collection Registered",
                 description=(
-                    f"**{name}**\n"
-                    f"`{collection_id}`\n\n"
-                    f"**Vault:** {vault.value}\n"
-                    f"**Series:** {series}\n"
+                    f"**{name}**\n`{collection_id}`\n\n"
+                    f"**Vault:** {vault.value}\n**Series:** {series}\n"
                     f"**Event:** {event_details or 'None'}\n\n"
                     "You can now upload its regular cards using `/upload`."
                 ),
                 color=EMBED_COLOR,
             )
-
-            embed.set_thumbnail(url=cover.url)
-
-            await interaction.followup.send(
-                embed=embed,
-                ephemeral=True,
-            )
-
+            embed.set_thumbnail(url=cover_url)
+            await interaction.followup.send(embed=embed, ephemeral=True)
         except Exception as error:
             print(f"[COLLECTION CREATE ERROR] {error!r}")
-
             await interaction.followup.send(
-                "The collection could not be saved. Check the bot logs.",
-                ephemeral=True,
+                f"The collection could not be saved: {error}", ephemeral=True
             )
 
     # --------------------------------------------------------
@@ -987,186 +867,124 @@ class Collection(commands.GroupCog, group_name="collection"):
         event_details="New event details.",
         clear_event_details="Choose True to clear existing event details.",
     )
-    @app_commands.choices(
-        vault=[
-            app_commands.Choice(name="BB - Velvet Moon", value="BB"),
-            app_commands.Choice(name="GG - Roseglass", value="GG"),
-            app_commands.Choice(name="BG - Golden Thread", value="BG"),
-            app_commands.Choice(name="EVENT - Special Events", value="EVENT"),
-        ]
-    )
+    @app_commands.choices(vault=[
+        app_commands.Choice(name="BB - Velvet Moon", value="BB"),
+        app_commands.Choice(name="GG - Roseglass", value="GG"),
+        app_commands.Choice(name="BG - Golden Thread", value="BG"),
+        app_commands.Choice(name="EVENT - Special Events", value="EVENT"),
+    ])
     @app_commands.check(is_bot_owner)
     async def edit(
-        self,
-        interaction: discord.Interaction,
-        collection_id: str,
-        name: str | None = None,
-        series: str | None = None,
+        self, interaction, collection_id: str,
+        name: str | None = None, series: str | None = None,
         vault: app_commands.Choice[str] | None = None,
         cover: discord.Attachment | None = None,
         event_details: str | None = None,
         clear_event_details: bool = False,
     ):
         collection_id = collection_id.strip().upper()
-
         if clear_event_details and event_details is not None:
             await interaction.response.send_message(
                 "Choose either new event details or clear event details, not both.",
                 ephemeral=True,
             )
             return
-
-        if name is not None:
-            name = name.strip()
-            if not name or len(name) > 100:
-                await interaction.response.send_message(
-                    "The collection name must contain 1–100 characters.",
-                    ephemeral=True,
-                )
-                return
-
-        if series is not None:
-            series = series.strip()
-            if not series or len(series) > 100:
-                await interaction.response.send_message(
-                    "The series name must contain 1–100 characters.",
-                    ephemeral=True,
-                )
-                return
-
-        if event_details is not None and len(event_details) > 100:
+        if name is not None and (not name.strip() or len(name.strip()) > 100):
             await interaction.response.send_message(
-                "Event details must be 100 characters or fewer.",
-                ephemeral=True,
+                "Collection name must contain 1–100 characters.", ephemeral=True
             )
             return
-
-        if cover is not None:
-            if not cover.content_type or not cover.content_type.startswith("image/"):
-                await interaction.response.send_message(
-                    "Please upload a valid image.",
-                    ephemeral=True,
-                )
-                return
-
-            if cover.size > 10 * 1024 * 1024:
-                await interaction.response.send_message(
-                    "The cover image must be 10 MB or smaller.",
-                    ephemeral=True,
-                )
-                return
-
-        if all(
-            value is None
-            for value in (name, series, vault, cover, event_details)
-        ) and not clear_event_details:
+        if series is not None and (not series.strip() or len(series.strip()) > 100):
             await interaction.response.send_message(
-                "You haven't provided anything to change.",
-                ephemeral=True,
+                "Series name must contain 1–100 characters.", ephemeral=True
+            )
+            return
+        if event_details is not None and len(event_details) > 100:
+            await interaction.response.send_message(
+                "Event details must be 100 characters or fewer.", ephemeral=True
+            )
+            return
+        if cover is not None and cover.size > MAX_COVER_SIZE:
+            await interaction.response.send_message(
+                "Cover image must be 10 MB or smaller.", ephemeral=True
+            )
+            return
+        if (
+            all(value is None for value in (name, series, vault, cover, event_details))
+            and not clear_event_details
+        ):
+            await interaction.response.send_message(
+                "You haven't provided anything to change.", ephemeral=True
             )
             return
 
         await interaction.response.defer(ephemeral=True, thinking=True)
-
         try:
-            with get_connection() as connection:
-                current = connection.execute(
-                    """
-                    SELECT collection_id, name, vault, series,
-                           cover_url, event_details
-                    FROM collections
-                    WHERE UPPER(collection_id) = ?
-                    """,
-                    (collection_id,),
-                ).fetchone()
+            current = await asyncio.to_thread(get_database_collection, collection_id)
+            if not current:
+                await interaction.followup.send(
+                    "That collection isn't registered in the database.", ephemeral=True
+                )
+                return
 
-                if not current:
+            new_vault = vault.value if vault else current["vault"]
+            if vault and new_vault != current["vault"]:
+                card_count = await asyncio.to_thread(
+                    get_database_card_count, collection_id
+                )
+                if card_count or get_legacy_card_count(collection_id):
                     await interaction.followup.send(
-                        "That collection isn't registered in the database.",
+                        "❌ You cannot change this collection's vault because it already has cards.",
                         ephemeral=True,
                     )
                     return
 
-                new_name = name if name is not None else current["name"]
-                new_series = series if series is not None else current["series"]
-                new_vault = vault.value if vault is not None else current["vault"]
-                new_cover = cover.url if cover is not None else current["cover_url"]
+            new_cover = current["cover_url"]
+            if cover is not None:
+                new_cover = await upload_cover_to_supabase(
+                    cover, collection_id, new_vault
+                )
 
-                if clear_event_details:
-                    new_event_details = None
-                elif event_details is not None:
-                    new_event_details = event_details.strip()
-                else:
-                    new_event_details = current["event_details"]
+            new_name = name.strip() if name is not None else current["name"]
+            new_series = series.strip() if series is not None else current["series"]
+            if clear_event_details:
+                new_event_details = None
+            elif event_details is not None:
+                new_event_details = event_details.strip()
+            else:
+                new_event_details = current["event_details"]
 
-                if vault is not None and new_vault != current["vault"]:
-                    card_count = connection.execute(
-                        """
-                        SELECT COUNT(*) AS total
-                        FROM cards
-                        WHERE UPPER(collection_id) = ?
-                        """,
-                        (collection_id,),
-                    ).fetchone()["total"]
-
-                    legacy_count = get_legacy_card_count(collection_id)
-
-                    if card_count or legacy_count:
-                        await interaction.followup.send(
-                            "❌ You cannot change this collection's vault "
-                            "because it already has cards.",
-                            ephemeral=True,
-                        )
-                        return
-
+            with get_connection() as connection:
                 connection.execute(
                     """
                     UPDATE collections
-                    SET name = ?,
-                        vault = ?,
-                        series = ?,
-                        cover_url = ?,
-                        event_details = ?
+                    SET name = ?, vault = ?, series = ?,
+                        cover_url = ?, event_details = ?
                     WHERE UPPER(collection_id) = ?
                     """,
                     (
-                        new_name,
-                        new_vault,
-                        new_series,
-                        new_cover,
-                        new_event_details,
-                        collection_id,
+                        new_name, new_vault, new_series, new_cover,
+                        new_event_details, collection_id,
                     ),
                 )
 
             clear_image_caches()
-
             embed = discord.Embed(
                 title="✏️ Collection Updated",
                 description=(
-                    f"**{new_name}**\n"
-                    f"`{collection_id}`\n\n"
-                    f"**Vault:** {new_vault}\n"
-                    f"**Series:** {new_series}\n"
+                    f"**{new_name}**\n`{collection_id}`\n\n"
+                    f"**Vault:** {new_vault}\n**Series:** {new_series}\n"
                     f"**Event:** {new_event_details or 'None'}\n\n"
                     "Your changes have been saved."
                 ),
                 color=EMBED_COLOR,
             )
-
             embed.set_thumbnail(url=new_cover)
-
-            await interaction.followup.send(
-                embed=embed,
-                ephemeral=True,
-            )
-
+            await interaction.followup.send(embed=embed, ephemeral=True)
         except Exception as error:
             print(f"[COLLECTION EDIT ERROR] {error!r}")
-
             await interaction.followup.send(
-                "The collection could not be updated. Check the bot logs.",
-                ephemeral=True,
+                f"The collection could not be updated: {error}", ephemeral=True
             )
 
     # --------------------------------------------------------
@@ -1177,38 +995,25 @@ class Collection(commands.GroupCog, group_name="collection"):
         name="delete",
         description="Delete an empty collection.",
     )
-    @app_commands.describe(
-        collection_id="ID of the collection to delete.",
-    )
+    @app_commands.describe(collection_id="ID of the collection to delete.")
     @app_commands.check(is_bot_owner)
-    async def delete(
-        self,
-        interaction: discord.Interaction,
-        collection_id: str,
-    ):
+    async def delete(self, interaction, collection_id: str):
         collection_id = collection_id.strip().upper()
-
         await interaction.response.defer(ephemeral=True)
-
         try:
-            current = get_database_collection(collection_id)
-
+            current = await asyncio.to_thread(get_database_collection, collection_id)
             if not current:
                 await interaction.followup.send(
-                    "That collection isn't registered in the database. "
-                    "Legacy JSON collections cannot be deleted using this command.",
+                    "That collection isn't registered in the database. Legacy JSON collections cannot be deleted using this command.",
                     ephemeral=True,
                 )
                 return
-
-            card_count = get_database_card_count(collection_id)
+            card_count = await asyncio.to_thread(get_database_card_count, collection_id)
             legacy_count = get_legacy_card_count(collection_id)
-
             if card_count or legacy_count:
                 await interaction.followup.send(
                     "❌ This collection contains cards and cannot be deleted.\n\n"
-                    "Remove or safely migrate its cards first. "
-                    "No card artwork or player inventory has been touched.",
+                    "Remove or safely migrate its cards first. No card artwork or player inventory has been touched.",
                     ephemeral=True,
                 )
                 return
@@ -1216,32 +1021,21 @@ class Collection(commands.GroupCog, group_name="collection"):
             embed = discord.Embed(
                 title="⚠️ Confirm Collection Deletion",
                 description=(
-                    f"Are you sure you want to delete "
-                    f"**{current['name']}** (`{collection_id}`)?\n\n"
-                    "This action removes the collection record only. "
-                    "It does not delete Supabase images or player inventory.\n\n"
+                    f"Are you sure you want to delete **{current['name']}** (`{collection_id}`)?\n\n"
+                    "This action removes the collection record only. It does not delete Supabase images or player inventory.\n\n"
                     "**You cannot undo this action.**"
                 ),
                 color=EMBED_COLOR,
             )
-
-            view = DeleteConfirmationView(
-                interaction.user.id,
-                collection_id,
-            )
-
             await interaction.followup.send(
                 embed=embed,
-                view=view,
+                view=DeleteConfirmationView(interaction.user.id, collection_id),
                 ephemeral=True,
             )
-
         except Exception as error:
             print(f"[COLLECTION DELETE CHECK ERROR] {error!r}")
-
             await interaction.followup.send(
-                "The collection could not be checked. See the bot logs.",
-                ephemeral=True,
+                "The collection could not be checked. See the bot logs.", ephemeral=True
             )
 
     # --------------------------------------------------------
@@ -1252,60 +1046,37 @@ class Collection(commands.GroupCog, group_name="collection"):
         name="browse",
         description="Browse all Magic Cabinet collections.",
     )
-    async def browse(self, interaction: discord.Interaction):
+    async def browse(self, interaction):
         await interaction.response.defer()
-
         try:
             view = CollectionView(self.bot, interaction.user.id)
-
             page_collections = view.get_page_collections()
             image_bytes = await build_gallery(page_collections)
-
-            file = discord.File(
-                io.BytesIO(image_bytes),
-                filename="collection_gallery.png",
-            )
+            file = discord.File(io.BytesIO(image_bytes), filename="collection_gallery.png")
 
             total = len(view.get_filtered())
-
-            if total:
-                start = 1
-                end = min(PAGE_SIZE, total)
-                range_text = f"Collections **{start}–{end}**"
-            else:
-                range_text = "No collections found."
-
+            range_text = (
+                f"Collections **1–{min(PAGE_SIZE, total)}**"
+                if total else "No collections found."
+            )
             embed = discord.Embed(
                 title="The Collection",
-                description=(
-                    f"Page **1 / {view.page_count()}**\n"
-                    f"{range_text}"
-                ),
+                description=f"Page **1 / {view.page_count()}**\n{range_text}",
                 color=EMBED_COLOR,
             )
-
             embed.set_image(url="attachment://collection_gallery.png")
             embed.set_footer(text="Select a collection to open it.")
 
-            await interaction.followup.send(
-                embeds=[
-                    discord.Embed(
-                        color=EMBED_COLOR,
-                    ).set_image(url=HEADER_URL),
-                    embed,
-                    discord.Embed(
-                        color=EMBED_COLOR,
-                    ).set_image(url=DIVIDER_URL),
-                ],
-                file=file,
-                view=view,
-            )
-
+            embeds = [
+                discord.Embed(color=EMBED_COLOR).set_image(url=HEADER_URL),
+                embed,
+                discord.Embed(color=EMBED_COLOR).set_image(url=DIVIDER_URL),
+            ]
+            await interaction.followup.send(embeds=embeds, file=file, view=view)
         except Exception as error:
             print(f"[COLLECTION BROWSE ERROR] {error!r}")
-
             await interaction.followup.send(
-                "The collection gallery could not be loaded.",
+                "The collection gallery could not be loaded. Please check the bot logs.",
                 ephemeral=True,
             )
 
@@ -1315,10 +1086,8 @@ class Collection(commands.GroupCog, group_name="collection"):
 # ============================================================
 
 class CollectionView(discord.ui.View):
-
     def __init__(self, bot, user_id, page=0, vault=None, status=None):
         super().__init__(timeout=1800)
-
         self.bot = bot
         self.user_id = user_id
         self.page = page
@@ -1326,7 +1095,6 @@ class CollectionView(discord.ui.View):
         self.status = status
         self.current_collections = []
         self.owned_ids = set()
-
         self.refresh_components()
 
     async def interaction_check(self, interaction):
@@ -1336,98 +1104,66 @@ class CollectionView(discord.ui.View):
                 ephemeral=True,
             )
             return False
-
         return True
 
     def get_filtered(self):
         return filtered_collections(
-            vault=self.vault,
-            status=self.status,
-            owned_ids=self.owned_ids,
+            vault=self.vault, status=self.status, owned_ids=self.owned_ids
         )
 
     def page_count(self):
-        return max(
-            1,
-            math.ceil(len(self.get_filtered()) / PAGE_SIZE),
-        )
+        return max(1, math.ceil(len(self.get_filtered()) / PAGE_SIZE))
 
     def get_page_collections(self):
         collections = self.get_filtered()
-        total_pages = max(1, math.ceil(len(collections) / PAGE_SIZE))
-
-        self.page = max(0, min(self.page, total_pages - 1))
-
+        pages = max(1, math.ceil(len(collections) / PAGE_SIZE))
+        self.page = max(0, min(self.page, pages - 1))
         start = self.page * PAGE_SIZE
         return collections[start:start + PAGE_SIZE]
 
     def refresh_components(self):
         self.clear_items()
+        self.current_collections = self.get_page_collections()
 
-        page_collections = self.get_page_collections()
-        self.current_collections = page_collections
-
-        if page_collections:
+        if self.current_collections:
             options = [
                 discord.SelectOption(
-                    label=(
-                        f"{item.get('id')} • "
-                        f"{item.get('name', 'Collection')}"
-                    )[:100],
+                    label=f"{item.get('id')} • {item.get('name', 'Collection')}"[:100],
                     value=str(item.get("id")),
-                    description=(
-                        f"{item.get('series', '')} • "
-                        f"{item.get('vault', '')}"
-                    )[:100],
+                    description=f"{item.get('series', '')} • {item.get('vault', '')}"[:100],
                 )
-                for item in page_collections
+                for item in self.current_collections
             ]
-
             self.add_item(CollectionSelect(self, options))
 
-        for vault_code, label in (
-            ("BB", "🌙 BB"),
-            ("GG", "🌹 GG"),
-            ("BG", "🪡 BG"),
-            ("EVENT", "🎉 Event"),
+        for code, label in (
+            ("BB", "🌙 BB"), ("GG", "🌹 GG"),
+            ("BG", "🪡 BG"), ("EVENT", "🎉 Event"),
         ):
-            button = VaultButton(self, vault_code, label)
-
-            if self.vault == vault_code:
+            button = VaultButton(self, code, label)
+            if self.vault == code:
                 button.style = discord.ButtonStyle.danger
-
             self.add_item(button)
 
         self.add_item(StatusSelect(self, self.status))
-
         previous = PreviousButton(self)
         previous.disabled = self.page <= 0
         self.add_item(previous)
-
         next_button = NextButton(self)
         next_button.disabled = self.page >= self.page_count() - 1
         self.add_item(next_button)
-
         self.add_item(SearchButton(self))
 
     async def refresh_message(self, interaction):
         if self.status:
             self.owned_ids = await asyncio.to_thread(
-                get_owned_card_ids,
-                self.user_id,
+                get_owned_card_ids, self.user_id
             )
-
         self.refresh_components()
-
         image_bytes = await build_gallery(self.current_collections)
-
-        file = discord.File(
-            io.BytesIO(image_bytes),
-            filename="collection_gallery.png",
-        )
+        file = discord.File(io.BytesIO(image_bytes), filename="collection_gallery.png")
 
         total = len(self.get_filtered())
-
         if total:
             start = self.page * PAGE_SIZE + 1
             end = min((self.page + 1) * PAGE_SIZE, total)
@@ -1437,20 +1173,13 @@ class CollectionView(discord.ui.View):
 
         embed = discord.Embed(
             title="The Collection",
-            description=(
-                f"Page **{self.page + 1} / {self.page_count()}**\n"
-                f"{range_text}"
-            ),
+            description=f"Page **{self.page + 1} / {self.page_count()}**\n{range_text}",
             color=EMBED_COLOR,
         )
-
         embed.set_image(url="attachment://collection_gallery.png")
         embed.set_footer(text="Select a collection to open it.")
-
         await interaction.response.edit_message(
-            embeds=[embed],
-            attachments=[file],
-            view=self,
+            embeds=[embed], attachments=[file], view=self
         )
 
 
@@ -1458,79 +1187,47 @@ class CollectionView(discord.ui.View):
 # COLLECTION SELECT
 # ============================================================
 
-class CollectionSelect(discord.ui.Select):
+async def send_collection_board(interaction, collection_id):
+    collection = await asyncio.to_thread(get_collection, collection_id)
+    if collection is None:
+        await interaction.followup.send("Collection not found.", ephemeral=True)
+        return
 
+    owned_ids = await asyncio.to_thread(get_owned_card_ids, interaction.user.id)
+    image_bytes = await build_collection_board(collection, owned_ids)
+    file = discord.File(io.BytesIO(image_bytes), filename="collection.png")
+
+    status, count = await asyncio.to_thread(
+        get_collection_status, collection_id, owned_ids
+    )
+    description = (
+        f"**{collection.get('id')}**\n"
+        f"{collection.get('series', '')}\n"
+    )
+    if collection.get("event_details"):
+        description += f"🎉 **Event:** {collection['event_details']}\n"
+    description += f"\n{status_emoji(status)} **{status}** • **{count}/6**"
+
+    embed = discord.Embed(
+        title=collection.get("name", "Collection"),
+        description=description,
+        color=EMBED_COLOR,
+    )
+    embed.set_image(url="attachment://collection.png")
+    await interaction.followup.send(embed=embed, file=file, ephemeral=True)
+
+
+class CollectionSelect(discord.ui.Select):
     def __init__(self, parent_view, options):
         self.parent_view = parent_view
-
         super().__init__(
-            placeholder="Open Collection",
-            min_values=1,
-            max_values=1,
-            options=options,
-            row=0,
+            placeholder="Open Collection", min_values=1, max_values=1,
+            options=options, row=0,
         )
 
     async def callback(self, interaction):
         await interaction.response.defer(ephemeral=True)
-
-        collection_id = self.values[0]
-        collection = get_collection(collection_id)
-
-        if collection is None:
-            await interaction.followup.send(
-                "Collection not found.",
-                ephemeral=True,
-            )
-            return
-
-        owned_ids = await asyncio.to_thread(
-            get_owned_card_ids,
-            interaction.user.id,
-        )
-
-        image_bytes = await build_collection_board(
-            collection,
-            owned_ids,
-        )
-
-        file = discord.File(
-            io.BytesIO(image_bytes),
-            filename="collection.png",
-        )
-
-        status, count = get_collection_status(
-            collection_id,
-            owned_ids,
-        )
-
-        description = (
-            f"**{collection.get('id')}**\n"
-            f"{collection.get('series', '')}\n"
-        )
-
-        if collection.get("event_details"):
-            description += (
-                f"🎉 **Event:** {collection['event_details']}\n"
-            )
-
-        description += (
-            f"\n{status_emoji(status)} **{status}** • **{count}/6**"
-        )
-
-        embed = discord.Embed(
-            title=collection.get("name", "Collection"),
-            description=description,
-            color=EMBED_COLOR,
-        )
-
-        embed.set_image(url="attachment://collection.png")
-
-        await interaction.followup.send(
-            embed=embed,
-            files=[file],
-            ephemeral=True,
-        )
+        await send_collection_board(interaction, self.values[0])
 
 
 # ============================================================
@@ -1538,25 +1235,19 @@ class CollectionSelect(discord.ui.Select):
 # ============================================================
 
 class VaultButton(discord.ui.Button):
-
     def __init__(self, parent_view, vault_code, label):
         self.parent_view = parent_view
         self.vault_code = vault_code
-
         super().__init__(
-            label=label,
-            style=discord.ButtonStyle.secondary,
-            row=1,
+            label=label, style=discord.ButtonStyle.secondary, row=1
         )
 
     async def callback(self, interaction):
-        if self.parent_view.vault == self.vault_code:
-            self.parent_view.vault = None
-        else:
-            self.parent_view.vault = self.vault_code
-
+        self.parent_view.vault = (
+            None if self.parent_view.vault == self.vault_code
+            else self.vault_code
+        )
         self.parent_view.page = 0
-
         await self.parent_view.refresh_message(interaction)
 
 
@@ -1565,48 +1256,32 @@ class VaultButton(discord.ui.Button):
 # ============================================================
 
 class StatusSelect(discord.ui.Select):
-
     def __init__(self, parent_view, current_status):
         self.parent_view = parent_view
-
         options = [
             discord.SelectOption(
-                label="All Collections",
-                value="ALL",
+                label="All Collections", value="ALL",
                 default=current_status is None,
             ),
             discord.SelectOption(
-                label="Completed",
-                value="Completed",
+                label="Completed", value="Completed",
                 default=current_status == "Completed",
             ),
             discord.SelectOption(
-                label="Ongoing",
-                value="Ongoing",
+                label="Ongoing", value="Ongoing",
                 default=current_status == "Ongoing",
             ),
             discord.SelectOption(
-                label="Unattended",
-                value="Unattended",
+                label="Unattended", value="Unattended",
                 default=current_status == "Unattended",
             ),
         ]
-
-        super().__init__(
-            placeholder="Filter by Status",
-            options=options,
-            row=2,
-        )
+        super().__init__(placeholder="Filter by Status", options=options, row=2)
 
     async def callback(self, interaction):
         value = self.values[0]
-
-        self.parent_view.status = (
-            None if value == "ALL" else value
-        )
-
+        self.parent_view.status = None if value == "ALL" else value
         self.parent_view.page = 0
-
         await self.parent_view.refresh_message(interaction)
 
 
@@ -1615,38 +1290,28 @@ class StatusSelect(discord.ui.Select):
 # ============================================================
 
 class PreviousButton(discord.ui.Button):
-
     def __init__(self, parent_view):
         self.parent_view = parent_view
-
         super().__init__(
-            label="‹ Previous",
-            style=discord.ButtonStyle.secondary,
-            row=3,
+            label="‹ Previous", style=discord.ButtonStyle.secondary, row=3
         )
 
     async def callback(self, interaction):
-        if self.parent_view.page > 0:
-            self.parent_view.page -= 1
-
+        self.parent_view.page = max(0, self.parent_view.page - 1)
         await self.parent_view.refresh_message(interaction)
 
 
 class NextButton(discord.ui.Button):
-
     def __init__(self, parent_view):
         self.parent_view = parent_view
-
         super().__init__(
-            label="Next ›",
-            style=discord.ButtonStyle.secondary,
-            row=3,
+            label="Next ›", style=discord.ButtonStyle.secondary, row=3
         )
 
     async def callback(self, interaction):
-        if self.parent_view.page < self.parent_view.page_count() - 1:
-            self.parent_view.page += 1
-
+        self.parent_view.page = min(
+            self.parent_view.page + 1, self.parent_view.page_count() - 1
+        )
         await self.parent_view.refresh_message(interaction)
 
 
@@ -1654,16 +1319,10 @@ class NextButton(discord.ui.Button):
 # SEARCH
 # ============================================================
 
-class CollectionSearchModal(
-    discord.ui.Modal,
-    title="Search Collection",
-):
-
+class CollectionSearchModal(discord.ui.Modal, title="Search Collection"):
     collection_id = discord.ui.TextInput(
-        label="Collection ID",
-        placeholder="Example: BB_1",
-        required=True,
-        max_length=30,
+        label="Collection ID", placeholder="Example: BB_1",
+        required=True, max_length=30,
     )
 
     def __init__(self, parent_view):
@@ -1672,76 +1331,17 @@ class CollectionSearchModal(
 
     async def on_submit(self, interaction):
         await interaction.response.defer(ephemeral=True)
-
-        collection_id = str(self.collection_id).strip().upper()
-        collection = get_collection(collection_id)
-
-        if collection is None:
-            await interaction.followup.send(
-                f"Collection **{collection_id}** was not found.",
-                ephemeral=True,
-            )
-            return
-
-        owned_ids = await asyncio.to_thread(
-            get_owned_card_ids,
-            interaction.user.id,
-        )
-
-        image_bytes = await build_collection_board(
-            collection,
-            owned_ids,
-        )
-
-        file = discord.File(
-            io.BytesIO(image_bytes),
-            filename="collection.png",
-        )
-
-        status, count = get_collection_status(
-            collection_id,
-            owned_ids,
-        )
-
-        description = (
-            f"**{collection.get('id')}**\n"
-            f"{collection.get('series', '')}\n"
-        )
-
-        if collection.get("event_details"):
-            description += (
-                f"🎉 **Event:** {collection['event_details']}\n"
-            )
-
-        description += (
-            f"\n{status_emoji(status)} **{status}** • **{count}/6**"
-        )
-
-        embed = discord.Embed(
-            title=collection.get("name", "Collection"),
-            description=description,
-            color=EMBED_COLOR,
-        )
-
-        embed.set_image(url="attachment://collection.png")
-
-        await interaction.followup.send(
-            embed=embed,
-            files=[file],
-            ephemeral=True,
+        await send_collection_board(
+            interaction, str(self.collection_id).strip().upper()
         )
 
 
 class SearchButton(discord.ui.Button):
-
     def __init__(self, parent_view):
         self.parent_view = parent_view
-
         super().__init__(
-            label="Search",
-            emoji="🔎",
-            style=discord.ButtonStyle.secondary,
-            row=3,
+            label="Search", emoji="🔎",
+            style=discord.ButtonStyle.secondary, row=3,
         )
 
     async def callback(self, interaction):
