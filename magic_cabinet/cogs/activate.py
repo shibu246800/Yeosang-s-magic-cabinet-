@@ -196,10 +196,7 @@ class Activate(commands.GroupCog, name="activate"):
                     color=EMBED_COLOR,
                 )
 
-                await interaction.followup.send(
-                    embed=embed,
-                    ephemeral=True,
-                )
+                await interaction.followup.send(embed=embed)
                 return
 
             active_boosters = data["active"]
@@ -249,10 +246,7 @@ class Activate(commands.GroupCog, name="activate"):
                         color=EMBED_COLOR,
                     )
 
-                    await interaction.followup.send(
-                        embed=embed,
-                        ephemeral=True,
-                    )
+                    await interaction.followup.send(embed=embed)
                     return
 
             tickets = data["tickets"]
@@ -270,10 +264,7 @@ class Activate(commands.GroupCog, name="activate"):
                     color=EMBED_COLOR,
                 )
 
-                await interaction.followup.send(
-                    embed=embed,
-                    ephemeral=True,
-                )
+                await interaction.followup.send(embed=embed)
                 return
 
             ticket_id, booster_id, _ = tickets[0]
@@ -290,10 +281,7 @@ class Activate(commands.GroupCog, name="activate"):
                     color=EMBED_COLOR,
                 )
 
-                await interaction.followup.send(
-                    embed=embed,
-                    ephemeral=True,
-                )
+                await interaction.followup.send(embed=embed)
                 return
 
             expires_at = await asyncio.to_thread(
@@ -315,10 +303,7 @@ class Activate(commands.GroupCog, name="activate"):
                     color=EMBED_COLOR,
                 )
 
-                await interaction.followup.send(
-                    embed=embed,
-                    ephemeral=True,
-                )
+                await interaction.followup.send(embed=embed)
                 return
 
             if booster["uses"] is None:
@@ -353,8 +338,7 @@ class Activate(commands.GroupCog, name="activate"):
 
             await interaction.followup.send(
                 "The Booster Ticket could not be activated. "
-                "Please try again later.",
-                ephemeral=True,
+                "Please try again later."
             )
 
 
