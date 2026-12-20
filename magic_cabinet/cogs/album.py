@@ -1,4 +1,3 @@
-
 """Magic Cabinet personal album."""
 
 import asyncio
@@ -45,6 +44,11 @@ VAULT_NAMES = {
     "BG": "GOLDEN THREAD",
 }
 
+VALID_VAULTS = {"BB", "GG", "BG"}
+
+# Only these six base-card slots count toward collection completion.
+BASE_RARITIES = {"★", "★★", "★★★", "★★★★"}
+
 DATA_FILE = (
     Path(__file__).resolve().parents[1]
     / "data"
@@ -59,28 +63,118 @@ ALL_CARDS = (
 )
 
 
+# ── Helpers ────────────────────────────────────────────
+
+def _row_value(row, key, index):
+    """Read a value from either a sqlite Row or tuple-like row."""
+    try:
+        return row[key]
+    except (KeyError, IndexError, TypeError):
+        return row[index]
+
+
+def _vault_from_collection_id(collection_id):
+    return str(collection_id).split("_", 1)[0].upper()
+
+
+def _legacy_card_map():
+    """Build a lookup for cards stored in the original Python files."""
+    result = {}
+
+    for card in ALL_CARDS:
+        try:
+            card_id = str(card["id"])
+            collection_id = str(card["collection_id"])
+            rarity = card.get("stars", "")
+        except (KeyError, TypeError, ValueError):
+            continue
+
+        if rarity not in BASE_RARITIES:
+            continue
+
+        result[card_id] = {
+            "collection_id": collection_id,
+            "rarity": rarity,
+            "vault": _vault_from_collection_id(collection_id),
+        }
+
+    return result
+
+
+LEGACY_CARD_MAP = _legacy_card_map()
+
+
 # ── Collection data ────────────────────────────────────
 
 def load_collections():
-    if not DATA_FILE.exists():
-        return []
+    """Load collection metadata from JSON and Turso."""
 
-    with DATA_FILE.open("r", encoding="utf-8") as file:
-        data = json.load(file)
+    collections_by_id = {}
 
-    if isinstance(data, dict):
-        data = data.get("collections", [])
+    # Existing legacy collection definitions.
+    if DATA_FILE.exists():
+        with DATA_FILE.open("r", encoding="utf-8") as file:
+            data = json.load(file)
 
-    if not isinstance(data, list):
-        return []
+        if isinstance(data, dict):
+            data = data.get("collections", [])
+
+        if isinstance(data, list):
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+
+                collection_id = str(
+                    item.get("id", item.get("collection_id", ""))
+                ).strip()
+
+                if not collection_id:
+                    continue
+
+                item = dict(item)
+                item["id"] = collection_id
+                item["vault"] = (
+                    str(item.get("vault") or
+                        _vault_from_collection_id(collection_id)).upper()
+                )
+
+                collections_by_id[collection_id] = item
+
+    # Add collections created/uploaded through the database.
+    with get_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT collection_id, name, series
+            FROM collections
+            """
+        ).fetchall()
+
+    for row in rows:
+        collection_id = str(_row_value(row, "collection_id", 0))
+        name = _row_value(row, "name", 1)
+        series = _row_value(row, "series", 2)
+
+        if not collection_id:
+            continue
+
+        existing = collections_by_id.get(collection_id, {})
+
+        collections_by_id[collection_id] = {
+            **existing,
+            "id": collection_id,
+            "name": name or existing.get("name", "Unnamed Collection"),
+            "series": series or existing.get("series", ""),
+            "vault": existing.get("vault")
+            or _vault_from_collection_id(collection_id),
+        }
 
     return sorted(
-        data,
+        collections_by_id.values(),
         key=lambda item: (
             {"BB": 0, "GG": 1, "BG": 2}.get(
-                str(item.get("vault", "")).upper(), 3
+                get_collection_vault(item), 3
             ),
-            str(item.get("id", "")),
+            get_collection_id(item),
         ),
     )
 
@@ -99,16 +193,27 @@ def get_collection_name(collection):
 
 
 def get_collection_vault(collection):
-    return str(collection.get("vault", "")).upper()
+    collection_id = get_collection_id(collection)
+
+    return str(
+        collection.get("vault")
+        or _vault_from_collection_id(collection_id)
+    ).upper()
 
 
 # ── Album database ─────────────────────────────────────
 
 def get_player_progress(user_id):
-    """Fetch owned cards and claimed collection rewards."""
+    """
+    Fetch the player's owned cards, selected vaults and claimed rewards.
+
+    Database card records take priority over legacy card definitions when
+    the same numeric Card ID exists in both sources.
+    """
 
     with get_connection() as connection:
-        rows = connection.execute(
+
+        bag_rows = connection.execute(
             """
             SELECT card_id
             FROM bag
@@ -126,49 +231,142 @@ def get_player_progress(user_id):
             (user_id,),
         ).fetchall()
 
-    owned_ids = {str(row[0]) for row in rows}
-    claimed_collections = {str(row[0]) for row in claimed_rows}
+        vault_rows = connection.execute(
+            """
+            SELECT vault
+            FROM player_vaults
+            WHERE user_id = ?
+            """,
+            (user_id,),
+        ).fetchall()
 
-    return owned_ids, claimed_collections
+        owned_ids = {
+            str(_row_value(row, "card_id", 0))
+            for row in bag_rows
+        }
+
+        claimed_collections = {
+            str(_row_value(row, "collection_id", 0))
+            for row in claimed_rows
+        }
+
+        selected_vaults = {
+            str(_row_value(row, "vault", 0)).upper()
+            for row in vault_rows
+        } & VALID_VAULTS
+
+        # Look up all owned cards in Turso.
+        database_card_map = {}
+
+        if owned_ids:
+            placeholders = ", ".join("?" for _ in owned_ids)
+
+            card_rows = connection.execute(
+                f"""
+                SELECT card_id, collection_id, rarity, vault
+                FROM cards
+                WHERE card_id IN ({placeholders})
+                """,
+                tuple(owned_ids),
+            ).fetchall()
+
+            for row in card_rows:
+                card_id = str(_row_value(row, "card_id", 0))
+                rarity = _row_value(row, "rarity", 2)
+
+                if rarity not in BASE_RARITIES:
+                    continue
+
+                collection_id = str(
+                    _row_value(row, "collection_id", 1)
+                )
+
+                vault = str(
+                    _row_value(row, "vault", 3)
+                    or _vault_from_collection_id(collection_id)
+                ).upper()
+
+                database_card_map[card_id] = {
+                    "collection_id": collection_id,
+                    "rarity": rarity,
+                    "vault": vault,
+                }
+
+    # Legacy fallback. Database entries take priority.
+    card_map = {}
+
+    for card_id in owned_ids:
+        if card_id in database_card_map:
+            card_map[card_id] = database_card_map[card_id]
+        elif card_id in LEGACY_CARD_MAP:
+            card_map[card_id] = LEGACY_CARD_MAP[card_id]
+
+    return (
+        owned_ids,
+        claimed_collections,
+        card_map,
+        selected_vaults,
+    )
 
 
 # ── Player-specific collections ────────────────────────
 
-def get_player_collections(
-    collections,
-    owned_ids,
-    claimed_collections,
-):
-    """Show only collections recorded for this player."""
+def get_player_collections(collections, progress_data):
+    """Show collections in which the player owns at least one base card."""
+
+    (
+        owned_ids,
+        claimed_collections,
+        card_map,
+        selected_vaults,
+    ) = progress_data
 
     player_collection_ids = {
-        str(card.get("collection_id", ""))
-        for card in ALL_CARDS
-        if str(card.get("id", "")) in owned_ids
+        card_map[card_id]["collection_id"]
+        for card_id in owned_ids
+        if card_id in card_map
+        and card_map[card_id]["vault"] in selected_vaults
     }
 
+    # A claimed collection remains visible even if its Bag contents change.
     player_collection_ids.update(claimed_collections)
 
     return [
         collection
         for collection in collections
-        if get_collection_id(collection) in player_collection_ids
+        if (
+            get_collection_id(collection) in player_collection_ids
+            and get_collection_vault(collection) in selected_vaults
+        )
     ]
 
 
 # ── Collection progress ─────────────────────────────────
 
-def get_progress(collection_id, owned_ids, claimed_collections):
+def get_progress(collection_id, progress_data):
+    """
+    Calculate progress directly from unique owned base Card IDs.
 
-    collection_cards = [
-        card for card in ALL_CARDS
-        if str(card.get("collection_id", "")) == collection_id
-    ]
+    1–5 cards: Ongoing
+    6 cards: Completed, reward unclaimed
+    Claimed reward: 7/7
+    """
+
+    (
+        owned_ids,
+        claimed_collections,
+        card_map,
+        selected_vaults,
+    ) = progress_data
 
     owned_count = len({
-        str(card.get("id"))
-        for card in collection_cards
-        if str(card.get("id")) in owned_ids
+        card_id
+        for card_id in owned_ids
+        if (
+            card_id in card_map
+            and card_map[card_id]["collection_id"] == collection_id
+            and card_map[card_id]["vault"] in selected_vaults
+        )
     })
 
     owned_count = min(owned_count, 6)
@@ -186,8 +384,6 @@ def get_progress(collection_id, owned_ids, claimed_collections):
 
 def build_album_embeds(page, collections, progress_data):
     """Build the three embeds: header, information and footer."""
-
-    owned_ids, claimed_collections = progress_data
 
     total_pages = max(
         1,
@@ -238,8 +434,7 @@ def build_album_embeds(page, collections, progress_data):
 
         emoji, count, maximum, status = get_progress(
             collection_id,
-            owned_ids,
-            claimed_collections,
+            progress_data,
         )
 
         info_embed.description += (
@@ -276,6 +471,22 @@ def build_album_embeds(page, collections, progress_data):
     ]
 
 
+# ── Album refresh ──────────────────────────────────────
+
+def load_player_album(user_id):
+    """Reload collection metadata and player progress together."""
+
+    collections = load_collections()
+    progress_data = get_player_progress(user_id)
+
+    collections = get_player_collections(
+        collections,
+        progress_data,
+    )
+
+    return collections, progress_data
+
+
 # ── Search modal ───────────────────────────────────────
 
 class AlbumSearchModal(
@@ -299,10 +510,14 @@ class AlbumSearchModal(
 
         searched_id = self.collection_id.value.strip().upper()
 
+        collections, progress_data = await asyncio.to_thread(
+            load_player_album,
+            interaction.user.id,
+        )
+
         index = next(
             (
-                i for i, collection
-                in enumerate(self.album_view.collections)
+                i for i, collection in enumerate(collections)
                 if get_collection_id(collection).upper()
                 == searched_id
             ),
@@ -311,20 +526,14 @@ class AlbumSearchModal(
 
         if index is None:
             await interaction.response.send_message(
-                f"Collection `{searched_id}` was not found.",
+                f"Collection `{searched_id}` was not found in your album.",
                 ephemeral=True,
             )
             return
 
+        self.album_view.collections = collections
         self.album_view.page = index // PAGE_SIZE
         self.album_view.update_buttons()
-
-        await interaction.response.defer()
-
-        progress_data = await asyncio.to_thread(
-            get_player_progress,
-            interaction.user.id,
-        )
 
         embeds = build_album_embeds(
             self.album_view.page,
@@ -332,7 +541,7 @@ class AlbumSearchModal(
             progress_data,
         )
 
-        await interaction.edit_original_response(
+        await interaction.response.edit_message(
             embeds=embeds,
             view=self.album_view,
         )
@@ -358,6 +567,8 @@ class AlbumView(discord.ui.View):
             (len(self.collections) + PAGE_SIZE - 1) // PAGE_SIZE,
         )
 
+        self.page = max(0, min(self.page, total_pages - 1))
+
         self.previous_button.disabled = self.page <= 0
         self.next_button.disabled = self.page >= total_pages - 1
 
@@ -372,26 +583,15 @@ class AlbumView(discord.ui.View):
 
         return True
 
-    @discord.ui.button(
-        label="‹ Previous",
-        style=discord.ButtonStyle.secondary,
-        row=0,
-    )
-    async def previous_button(
-        self,
-        interaction: discord.Interaction,
-        button: discord.ui.Button,
-    ):
+    async def refresh_album(self, interaction):
 
-        self.page -= 1
-        self.update_buttons()
-
-        await interaction.response.defer()
-
-        progress_data = await asyncio.to_thread(
-            get_player_progress,
+        collections, progress_data = await asyncio.to_thread(
+            load_player_album,
             interaction.user.id,
         )
+
+        self.collections = collections
+        self.update_buttons()
 
         embeds = build_album_embeds(
             self.page,
@@ -403,6 +603,23 @@ class AlbumView(discord.ui.View):
             embeds=embeds,
             view=self,
         )
+
+    @discord.ui.button(
+        label="‹ Previous",
+        style=discord.ButtonStyle.secondary,
+        row=0,
+    )
+    async def previous_button(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ):
+
+        await interaction.response.defer()
+
+        self.page = max(0, self.page - 1)
+
+        await self.refresh_album(interaction)
 
     @discord.ui.button(
         label="Next ›",
@@ -415,26 +632,11 @@ class AlbumView(discord.ui.View):
         button: discord.ui.Button,
     ):
 
-        self.page += 1
-        self.update_buttons()
-
         await interaction.response.defer()
 
-        progress_data = await asyncio.to_thread(
-            get_player_progress,
-            interaction.user.id,
-        )
+        self.page += 1
 
-        embeds = build_album_embeds(
-            self.page,
-            self.collections,
-            progress_data,
-        )
-
-        await interaction.edit_original_response(
-            embeds=embeds,
-            view=self,
-        )
+        await self.refresh_album(interaction)
 
     @discord.ui.button(
         label="Search",
@@ -469,21 +671,9 @@ class Album(commands.Cog):
         await interaction.response.defer(thinking=True)
 
         try:
-            collections = await asyncio.to_thread(
-                load_collections
-            )
-
-            progress_data = await asyncio.to_thread(
-                get_player_progress,
+            collections, progress_data = await asyncio.to_thread(
+                load_player_album,
                 interaction.user.id,
-            )
-
-            owned_ids, claimed_collections = progress_data
-
-            collections = get_player_collections(
-                collections,
-                owned_ids,
-                claimed_collections,
             )
 
             view = AlbumView(
