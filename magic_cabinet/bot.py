@@ -244,6 +244,7 @@ class MagicCabinetBot(commands.Bot):
             "magic_cabinet.cogs.upload",
             "magic_cabinet.cogs.event",
             "magic_cabinet.cogs.gamble",
+            "magic_cabinet.cogs.help",
         ]
 
         for extension in extensions:
