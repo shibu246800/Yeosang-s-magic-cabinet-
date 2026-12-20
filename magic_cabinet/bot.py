@@ -116,6 +116,10 @@ def check_command_access(
     return "allowed"
 
 
+# ---------------------------------------------------------
+# APPLICATION COMMAND TREE
+# ---------------------------------------------------------
+
 class CabinetCommandTree(app_commands.CommandTree):
 
     async def interaction_check(
@@ -189,11 +193,18 @@ class CabinetCommandTree(app_commands.CommandTree):
 
 
 # ---------------------------------------------------------
-# BOT
+# BOT INTENTS
 # ---------------------------------------------------------
 
 intents = discord.Intents.default()
 
+# REQUIRED FOR PREFIX COMMANDS SUCH AS !yhelp
+intents.message_content = True
+
+
+# ---------------------------------------------------------
+# BOT
+# ---------------------------------------------------------
 
 class MagicCabinetBot(commands.Bot):
 
@@ -253,17 +264,28 @@ class MagicCabinetBot(commands.Bot):
 
         print("=== ALL EXTENSIONS LOADED ===")
 
+        # Sync application commands.
         synced = await self.tree.sync()
 
         print(
             f"=== SYNCED {len(synced)} APPLICATION COMMANDS ==="
         )
 
+        # Prefix command diagnostics.
+        print("=== PREFIX COMMANDS REGISTERED ===")
+
+        for command in self.walk_commands():
+            print(f"Prefix command: !{command.qualified_name}")
+
+        print("=== COMMAND REGISTRATION COMPLETE ===")
+
 
 bot = MagicCabinetBot(
     command_prefix="!",
     intents=intents,
     tree_cls=CabinetCommandTree,
+    help_command=None,
+    case_insensitive=True,
 )
 
 
@@ -273,11 +295,18 @@ bot = MagicCabinetBot(
 
 @bot.event
 async def on_ready():
+    print("=" * 50)
     print(f"Magic Cabinet is online as {bot.user}")
+    print(f"Bot ID: {bot.user.id}")
+    print(f"Message Content Intent: {bot.intents.message_content}")
+    print(f"Loaded Prefix Commands: {len(list(bot.walk_commands()))}")
+    print("=" * 50)
 
 
 @bot.listen("on_interaction")
-async def interaction_diagnostic(interaction: discord.Interaction):
+async def interaction_diagnostic(
+    interaction: discord.Interaction,
+):
     """Log incoming component interactions for debugging."""
 
     try:
