@@ -54,14 +54,21 @@ HEADER_URL = (
     "https://raw.githubusercontent.com/shibu246800/"
     "Yeosang-s-magic-cabinet-/refs/heads/main/"
     "magic_cabinet/cogs/profile/"
-    "Untitled13_20261005205021.jpg"
+    "file_000000006fac82118a28420896fd99f0.png"
 )
-DIVIDER_URL = (
+FOOTER_URL = (
     "https://raw.githubusercontent.com/shibu246800/"
     "Yeosang-s-magic-cabinet-/refs/heads/main/"
     "magic_cabinet/cogs/profile/"
-    "Untitled14_20261003173415.jpg"
+    "Untitled4_20261219174501.png"
 )
+
+
+def management_embeds(content_embed: discord.Embed) -> list[discord.Embed]:
+    """Wrap a management embed with the Cabinet's standard header and footer."""
+    header = discord.Embed(color=EMBED_COLOR).set_image(url=HEADER_URL)
+    footer = discord.Embed(color=EMBED_COLOR).set_image(url=FOOTER_URL)
+    return [header, content_embed, footer]
 
 DATA_FILE = (
     Path(__file__).resolve().parent.parent
@@ -86,7 +93,6 @@ async def is_bot_owner(interaction: discord.Interaction) -> bool:
         if not interaction.response.is_done():
             await interaction.response.send_message(
                 "🔒 This command is restricted to the bot owner.",
-                ephemeral=True,
             )
         return False
     return True
@@ -661,7 +667,7 @@ class DeleteConfirmationView(discord.ui.View):
     async def interaction_check(self, interaction):
         if interaction.user.id != self.owner_id:
             await interaction.response.send_message(
-                "This confirmation belongs to the bot owner.", ephemeral=True
+                "This confirmation belongs to the bot owner."
             )
             return False
         return True
@@ -671,7 +677,7 @@ class DeleteConfirmationView(discord.ui.View):
         style=discord.ButtonStyle.danger,
     )
     async def confirm(self, interaction, button):
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer()
         try:
             collection_id = str(self.collection_id).strip().upper()
             with get_connection() as connection:
@@ -680,8 +686,13 @@ class DeleteConfirmationView(discord.ui.View):
                     (collection_id,),
                 ).fetchone()
                 if not row:
+                    result_embed = discord.Embed(
+                        title="Collection Not Found",
+                        description="Nothing was deleted.",
+                        color=EMBED_COLOR,
+                    )
                     await interaction.edit_original_response(
-                        content="Collection not found. Nothing was deleted.", view=None
+                        content=None, embed=result_embed, view=None
                     )
                     self.finished = True
                     self.stop()
@@ -693,12 +704,16 @@ class DeleteConfirmationView(discord.ui.View):
                 ).fetchone()["total"]
 
                 if card_count or get_legacy_card_count(collection_id):
-                    await interaction.edit_original_response(
-                        content=(
-                            "❌ Deletion cancelled. This collection contains cards. "
-                            "Remove or safely migrate them first."
+                    result_embed = discord.Embed(
+                        title="❌ Deletion Cancelled",
+                        description=(
+                            "This collection contains cards. Remove or safely migrate "
+                            "them first. No collection data was deleted."
                         ),
-                        view=None,
+                        color=EMBED_COLOR,
+                    )
+                    await interaction.edit_original_response(
+                        content=None, embed=result_embed, view=None,
                     )
                     self.finished = True
                     self.stop()
@@ -712,18 +727,26 @@ class DeleteConfirmationView(discord.ui.View):
             clear_image_caches()
             self.finished = True
             self.stop()
-            await interaction.edit_original_response(
-                content=(
-                    f"🗑️ Collection `{collection_id}` has been deleted. "
+            result_embed = discord.Embed(
+                title="🗑️ Collection Deleted",
+                description=(
+                    f"Collection `{collection_id}` has been deleted.\n\n"
                     "No Supabase images or player inventory were removed."
                 ),
-                view=None,
+                color=EMBED_COLOR,
+            )
+            await interaction.edit_original_response(
+                content=None, embed=result_embed, view=None,
             )
         except Exception as error:
             print(f"[COLLECTION DELETE ERROR] {error!r}")
+            result_embed = discord.Embed(
+                title="Delete Failed",
+                description="The collection could not be deleted. Check the bot logs.",
+                color=EMBED_COLOR,
+            )
             await interaction.edit_original_response(
-                content="The collection could not be deleted. Check the bot logs.",
-                view=None,
+                content=None, embed=result_embed, view=None,
             )
 
     @discord.ui.button(
@@ -733,8 +756,13 @@ class DeleteConfirmationView(discord.ui.View):
     async def cancel(self, interaction, button):
         self.finished = True
         self.stop()
+        result_embed = discord.Embed(
+            title="Deletion Cancelled",
+            description="Your collection is safe. Nothing was deleted.",
+            color=EMBED_COLOR,
+        )
         await interaction.response.edit_message(
-            content="Deletion cancelled. Your collection is safe.", view=None
+            content=None, embed=result_embed, view=None
         )
 
     async def on_timeout(self):
@@ -783,32 +811,31 @@ class Collection(commands.GroupCog, group_name="collection"):
 
         if not collection_id or not name or not series:
             await interaction.response.send_message(
-                "Collection ID, name and series cannot be empty.", ephemeral=True
+                "Collection ID, name and series cannot be empty."
             )
             return
         if len(collection_id) > 30 or len(name) > 100 or len(series) > 100:
             await interaction.response.send_message(
                 "Collection ID must be at most 30 characters; name and series at most 100.",
-                ephemeral=True,
-            )
+                            )
             return
         if event_details and len(event_details) > 100:
             await interaction.response.send_message(
-                "Event details must be 100 characters or fewer.", ephemeral=True
+                "Event details must be 100 characters or fewer."
             )
             return
         if cover.size > MAX_COVER_SIZE:
             await interaction.response.send_message(
-                "Cover image must be 10 MB or smaller.", ephemeral=True
+                "Cover image must be 10 MB or smaller."
             )
             return
 
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await interaction.response.defer(thinking=True)
         try:
             existing = await asyncio.to_thread(get_database_collection, collection_id)
             if existing:
                 await interaction.followup.send(
-                    f"Collection `{collection_id}` already exists.", ephemeral=True
+                    f"Collection `{collection_id}` already exists."
                 )
                 return
 
@@ -843,11 +870,11 @@ class Collection(commands.GroupCog, group_name="collection"):
                 color=EMBED_COLOR,
             )
             embed.set_thumbnail(url=cover_url)
-            await interaction.followup.send(embed=embed, ephemeral=True)
+            await interaction.followup.send(embed=embed)
         except Exception as error:
             print(f"[COLLECTION CREATE ERROR] {error!r}")
             await interaction.followup.send(
-                f"The collection could not be saved: {error}", ephemeral=True
+                f"The collection could not be saved: {error}"
             )
 
     # --------------------------------------------------------
@@ -886,27 +913,26 @@ class Collection(commands.GroupCog, group_name="collection"):
         if clear_event_details and event_details is not None:
             await interaction.response.send_message(
                 "Choose either new event details or clear event details, not both.",
-                ephemeral=True,
-            )
+                            )
             return
         if name is not None and (not name.strip() or len(name.strip()) > 100):
             await interaction.response.send_message(
-                "Collection name must contain 1–100 characters.", ephemeral=True
+                "Collection name must contain 1–100 characters."
             )
             return
         if series is not None and (not series.strip() or len(series.strip()) > 100):
             await interaction.response.send_message(
-                "Series name must contain 1–100 characters.", ephemeral=True
+                "Series name must contain 1–100 characters."
             )
             return
         if event_details is not None and len(event_details) > 100:
             await interaction.response.send_message(
-                "Event details must be 100 characters or fewer.", ephemeral=True
+                "Event details must be 100 characters or fewer."
             )
             return
         if cover is not None and cover.size > MAX_COVER_SIZE:
             await interaction.response.send_message(
-                "Cover image must be 10 MB or smaller.", ephemeral=True
+                "Cover image must be 10 MB or smaller."
             )
             return
         if (
@@ -914,16 +940,16 @@ class Collection(commands.GroupCog, group_name="collection"):
             and not clear_event_details
         ):
             await interaction.response.send_message(
-                "You haven't provided anything to change.", ephemeral=True
+                "You haven't provided anything to change."
             )
             return
 
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await interaction.response.defer(thinking=True)
         try:
             current = await asyncio.to_thread(get_database_collection, collection_id)
             if not current:
                 await interaction.followup.send(
-                    "That collection isn't registered in the database.", ephemeral=True
+                    "That collection isn't registered in the database."
                 )
                 return
 
@@ -935,8 +961,7 @@ class Collection(commands.GroupCog, group_name="collection"):
                 if card_count or get_legacy_card_count(collection_id):
                     await interaction.followup.send(
                         "❌ You cannot change this collection's vault because it already has cards.",
-                        ephemeral=True,
-                    )
+                                            )
                     return
 
             new_cover = current["cover_url"]
@@ -980,11 +1005,11 @@ class Collection(commands.GroupCog, group_name="collection"):
                 color=EMBED_COLOR,
             )
             embed.set_thumbnail(url=new_cover)
-            await interaction.followup.send(embed=embed, ephemeral=True)
+            await interaction.followup.send(embed=embed)
         except Exception as error:
             print(f"[COLLECTION EDIT ERROR] {error!r}")
             await interaction.followup.send(
-                f"The collection could not be updated: {error}", ephemeral=True
+                f"The collection could not be updated: {error}"
             )
 
     # --------------------------------------------------------
@@ -999,14 +1024,13 @@ class Collection(commands.GroupCog, group_name="collection"):
     @app_commands.check(is_bot_owner)
     async def delete(self, interaction, collection_id: str):
         collection_id = collection_id.strip().upper()
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer()
         try:
             current = await asyncio.to_thread(get_database_collection, collection_id)
             if not current:
                 await interaction.followup.send(
                     "That collection isn't registered in the database. Legacy JSON collections cannot be deleted using this command.",
-                    ephemeral=True,
-                )
+                                    )
                 return
             card_count = await asyncio.to_thread(get_database_card_count, collection_id)
             legacy_count = get_legacy_card_count(collection_id)
@@ -1014,8 +1038,7 @@ class Collection(commands.GroupCog, group_name="collection"):
                 await interaction.followup.send(
                     "❌ This collection contains cards and cannot be deleted.\n\n"
                     "Remove or safely migrate its cards first. No card artwork or player inventory has been touched.",
-                    ephemeral=True,
-                )
+                                    )
                 return
 
             embed = discord.Embed(
@@ -1030,12 +1053,11 @@ class Collection(commands.GroupCog, group_name="collection"):
             await interaction.followup.send(
                 embed=embed,
                 view=DeleteConfirmationView(interaction.user.id, collection_id),
-                ephemeral=True,
             )
         except Exception as error:
             print(f"[COLLECTION DELETE CHECK ERROR] {error!r}")
             await interaction.followup.send(
-                "The collection could not be checked. See the bot logs.", ephemeral=True
+                "The collection could not be checked. See the bot logs."
             )
 
     # --------------------------------------------------------
@@ -1067,12 +1089,9 @@ class Collection(commands.GroupCog, group_name="collection"):
             embed.set_image(url="attachment://collection_gallery.png")
             embed.set_footer(text="Select a collection to open it.")
 
-            embeds = [
-                discord.Embed(color=EMBED_COLOR).set_image(url=HEADER_URL),
-                embed,
-                discord.Embed(color=EMBED_COLOR).set_image(url=DIVIDER_URL),
-            ]
-            await interaction.followup.send(embeds=embeds, file=file, view=view)
+            await interaction.followup.send(
+                embeds=management_embeds(embed), file=file, view=view
+            )
         except Exception as error:
             print(f"[COLLECTION BROWSE ERROR] {error!r}")
             await interaction.followup.send(
@@ -1155,6 +1174,9 @@ class CollectionView(discord.ui.View):
         self.add_item(SearchButton(self))
 
     async def refresh_message(self, interaction):
+        # Acknowledge the click before database/image work; otherwise Discord can
+        # expire the component interaction and make buttons appear unresponsive.
+        await interaction.response.defer()
         if self.status:
             self.owned_ids = await asyncio.to_thread(
                 get_owned_card_ids, self.user_id
@@ -1178,8 +1200,12 @@ class CollectionView(discord.ui.View):
         )
         embed.set_image(url="attachment://collection_gallery.png")
         embed.set_footer(text="Select a collection to open it.")
-        await interaction.response.edit_message(
-            embeds=[embed], attachments=[file], view=self
+        # Edit the actual message carrying this view. This is reliable whether
+        # the gallery was sent as the initial response or as a follow-up message.
+        if interaction.message is None:
+            raise RuntimeError("The collection browse message is unavailable.")
+        await interaction.message.edit(
+            embeds=management_embeds(embed), attachments=[file], view=self
         )
 
 
