@@ -1,4 +1,3 @@
-
 """Magic Cabinet reward center."""
 
 import asyncio
@@ -13,7 +12,6 @@ from discord.ext import commands
 
 from magic_cabinet.database import get_connection
 from magic_cabinet.data.epic import CARDS as EPIC_CARDS
-from magic_cabinet.data.rare import CARDS as RARE_CARDS
 
 
 EMBED_COLOR = discord.Color.from_str("#4E0017")
@@ -22,6 +20,7 @@ MAGIC_EMOTE = "<:magic:1556011745770741832>"
 
 WEEKLY_GRAND_GLIMMERS = 25_000
 
+# Blind Box animation frames
 BLIND_BOX_FRAMES = [
     "https://raw.githubusercontent.com/shibu246800/Yeosang-s-magic-cabinet-/refs/heads/main/magic_cabinet/cogs/profile/Untitled18_20261005113854.png",
     "https://raw.githubusercontent.com/shibu246800/Yeosang-s-magic-cabinet-/refs/heads/main/magic_cabinet/cogs/profile/Untitled18_20261005113858.png",
@@ -31,14 +30,27 @@ BLIND_BOX_FRAMES = [
 
 CARD_WIDTH = 450
 CARD_HEIGHT = 630
+
 TEMPLATE_WIDTH = 480
 TEMPLATE_HEIGHT = 660
+
 CARD_GAP = 70
 ROW_GAP = 35
+
 BACKGROUND = (0, 0, 0, 0)
 GOLD = (212, 175, 55, 255)
 LIGHT_GOLD = (238, 220, 160, 255)
 
+# Database rarity values
+RARE_RARITY = "★★"
+EPIC_RARITY = "★★★"
+
+BLIND_BOX_VAULTS = ("BB", "GG", "BG")
+
+
+# --------------------------------------------------
+# DATABASE INITIALIZATION
+# --------------------------------------------------
 
 def initialize_rewards_database():
     with get_connection() as connection:
@@ -51,6 +63,10 @@ def initialize_rewards_database():
             """
         )
 
+
+# --------------------------------------------------
+# WEEKLY REWARDS
+# --------------------------------------------------
 
 def get_pending_rewards(user_id: int):
     with get_connection() as connection:
@@ -70,21 +86,29 @@ def get_pending_rewards(user_id: int):
 def get_blind_box_count(user_id: int) -> int:
     with get_connection() as connection:
         row = connection.execute(
-            "SELECT quantity FROM blind_boxes WHERE user_id = ?",
+            """
+            SELECT quantity
+            FROM blind_boxes
+            WHERE user_id = ?
+            """,
             (user_id,),
         ).fetchone()
 
-    return row["quantity"] if row else 0
+    return int(row["quantity"]) if row else 0
 
 
 def add_blind_boxes(user_id: int, amount: int):
+    if amount <= 0:
+        return
+
     with get_connection() as connection:
         connection.execute(
             """
             INSERT INTO blind_boxes (user_id, quantity)
             VALUES (?, ?)
             ON CONFLICT(user_id)
-            DO UPDATE SET quantity = blind_boxes.quantity + excluded.quantity
+            DO UPDATE SET
+                quantity = blind_boxes.quantity + excluded.quantity
             """,
             (user_id, amount),
         )
@@ -100,20 +124,113 @@ def remove_blind_box(user_id: int) -> bool:
             """,
             (user_id,),
         )
+
         return cursor.rowcount > 0
 
+
+# --------------------------------------------------
+# BLIND BOX CARD SELECTION
+# --------------------------------------------------
+
+def choose_blind_box_cards(user_id: int):
+    """
+    Fetch currently uploaded Rare and Epic cards from Turso.
+
+    Only regular BB, GG and BG cards are eligible.
+
+    Selection uses random.choices(), allowing duplicate cards.
+    The Blind Box is consumed only after confirming that
+    eligible cards exist.
+    """
+
+    with get_connection() as connection:
+
+        # Get the latest uploaded card records.
+        rows = connection.execute(
+            """
+            SELECT
+                card_id,
+                collection_id,
+                rarity,
+                vault,
+                image_url
+            FROM cards
+            WHERE rarity IN (?, ?)
+              AND vault IN (?, ?, ?)
+            """,
+            (
+                RARE_RARITY,
+                EPIC_RARITY,
+                "BB",
+                "GG",
+                "BG",
+            ),
+        ).fetchall()
+
+        eligible_cards = [
+            {
+                "id": int(row["card_id"]),
+                "collection_id": row["collection_id"],
+                "rarity": row["rarity"],
+                "vault": row["vault"],
+                "image": row["image_url"],
+            }
+            for row in rows
+            if row["image_url"]
+        ]
+
+        if not eligible_cards:
+            return {
+                "status": "empty_pool",
+                "cards": [],
+            }
+
+        # Five pulls. Repeated cards are allowed.
+        selected_cards = random.choices(
+            eligible_cards,
+            k=5,
+        )
+
+        # Consume one Blind Box only after confirming
+        # the card pool is available.
+        cursor = connection.execute(
+            """
+            UPDATE blind_boxes
+            SET quantity = quantity - 1
+            WHERE user_id = ?
+              AND quantity > 0
+            """,
+            (user_id,),
+        )
+
+        if cursor.rowcount == 0:
+            return {
+                "status": "no_box",
+                "cards": [],
+            }
+
+        return {
+            "status": "success",
+            "cards": selected_cards,
+        }
+
+
+# --------------------------------------------------
+# BAG SYSTEM
+# --------------------------------------------------
 
 def get_bag_quantity(user_id: int, card_id: int) -> int:
     with get_connection() as connection:
         row = connection.execute(
             """
-            SELECT quantity FROM bag
+            SELECT quantity
+            FROM bag
             WHERE user_id = ? AND card_id = ?
             """,
             (user_id, card_id),
         ).fetchone()
 
-    return row["quantity"] if row else 0
+    return int(row["quantity"]) if row else 0
 
 
 def add_to_bag(user_id: int, card_id: int):
@@ -130,7 +247,8 @@ def add_to_bag(user_id: int, card_id: int):
 
         row = connection.execute(
             """
-            SELECT quantity FROM bag
+            SELECT quantity
+            FROM bag
             WHERE user_id = ? AND card_id = ?
             """,
             (user_id, card_id),
@@ -139,6 +257,26 @@ def add_to_bag(user_id: int, card_id: int):
     return row["quantity"], row["quantity"] == 1
 
 
+def add_blind_box_cards(user_id: int, cards: list[dict]):
+    """Add all five revealed cards to the player's Bag."""
+
+    with get_connection() as connection:
+        for card in cards:
+            connection.execute(
+                """
+                INSERT INTO bag (user_id, card_id, quantity)
+                VALUES (?, ?, 1)
+                ON CONFLICT(user_id, card_id)
+                DO UPDATE SET quantity = bag.quantity + 1
+                """,
+                (user_id, int(card["id"])),
+            )
+
+
+# --------------------------------------------------
+# GLIMMERS
+# --------------------------------------------------
+
 def add_glimmers(user_id: int, amount: int):
     with get_connection() as connection:
         connection.execute(
@@ -146,11 +284,16 @@ def add_glimmers(user_id: int, amount: int):
             INSERT INTO balances (user_id, glimmers)
             VALUES (?, ?)
             ON CONFLICT(user_id)
-            DO UPDATE SET glimmers = balances.glimmers + excluded.glimmers
+            DO UPDATE SET
+                glimmers = balances.glimmers + excluded.glimmers
             """,
             (user_id, amount),
         )
 
+
+# --------------------------------------------------
+# WEEKLY EPIC REWARD
+# --------------------------------------------------
 
 def choose_new_epic(connection, user_id: int):
     """Choose an Epic card the player does not already own."""
@@ -164,28 +307,45 @@ def choose_new_epic(connection, user_id: int):
         (user_id,),
     ).fetchall()
 
-    owned_ids = {int(row["card_id"]) for row in rows}
+    owned_ids = {
+        int(row["card_id"])
+        for row in rows
+    }
 
     available = [
-        card for card in EPIC_CARDS
+        card
+        for card in EPIC_CARDS
         if int(card["id"]) not in owned_ids
     ]
 
     return random.choice(available) if available else None
 
 
-def choose_blind_box_cards():
-    return random.choices(RARE_CARDS + EPIC_CARDS, k=5)
-
+# --------------------------------------------------
+# BLIND BOX ARTWORK
+# --------------------------------------------------
 
 def draw_ornament(draw: ImageDraw.ImageDraw, x: int, y: int):
-    draw.ellipse((x - 14, y - 2, x - 10, y + 2), fill=LIGHT_GOLD)
-    draw.ellipse((x + 10, y - 2, x + 14, y + 2), fill=LIGHT_GOLD)
+    draw.ellipse(
+        (x - 14, y - 2, x - 10, y + 2),
+        fill=LIGHT_GOLD,
+    )
+
+    draw.ellipse(
+        (x + 10, y - 2, x + 14, y + 2),
+        fill=LIGHT_GOLD,
+    )
+
     draw.polygon(
         [
-            (x, y - 11), (x + 4, y - 4), (x + 11, y),
-            (x + 4, y + 4), (x, y + 11), (x - 4, y + 4),
-            (x - 11, y), (x - 4, y - 4),
+            (x, y - 11),
+            (x + 4, y - 4),
+            (x + 11, y),
+            (x + 4, y + 4),
+            (x, y + 11),
+            (x - 4, y + 4),
+            (x - 11, y),
+            (x - 4, y - 4),
         ],
         fill=GOLD,
     )
@@ -197,33 +357,65 @@ async def create_blind_box_display(cards: list[dict]) -> BytesIO:
     timeout = aiohttp.ClientTimeout(total=30)
 
     async with aiohttp.ClientSession(timeout=timeout) as session:
+
         for card in cards:
+
             async with session.get(card["image"]) as response:
                 response.raise_for_status()
                 image_data = await response.read()
 
-            image = Image.open(BytesIO(image_data)).convert("RGBA")
-            image.thumbnail((CARD_WIDTH, CARD_HEIGHT))
+            image = Image.open(
+                BytesIO(image_data)
+            ).convert("RGBA")
+
+            image.thumbnail(
+                (CARD_WIDTH, CARD_HEIGHT)
+            )
 
             canvas = Image.new(
                 "RGBA",
                 (TEMPLATE_WIDTH, TEMPLATE_HEIGHT),
                 BACKGROUND,
             )
+
             x = (TEMPLATE_WIDTH - image.width) // 2
             y = (TEMPLATE_HEIGHT - image.height) // 2
-            canvas.paste(image, (x, y), image)
+
+            canvas.paste(
+                image,
+                (x, y),
+                image,
+            )
+
             images.append(canvas)
 
-    top_width = TEMPLATE_WIDTH * 3 + CARD_GAP * 2
-    total_height = TEMPLATE_HEIGHT * 2 + ROW_GAP
+    top_width = (
+        TEMPLATE_WIDTH * 3
+        + CARD_GAP * 2
+    )
 
-    display = Image.new("RGBA", (top_width, total_height), BACKGROUND)
+    total_height = (
+        TEMPLATE_HEIGHT * 2
+        + ROW_GAP
+    )
+
+    display = Image.new(
+        "RGBA",
+        (top_width, total_height),
+        BACKGROUND,
+    )
+
     draw = ImageDraw.Draw(display)
 
+    # First row: 3 cards
     for index in range(3):
+
         x = index * (TEMPLATE_WIDTH + CARD_GAP)
-        display.alpha_composite(images[index], (x, 0))
+
+        display.alpha_composite(
+            images[index],
+            (x, 0),
+        )
 
         if index < 2:
             draw_ornament(
@@ -232,14 +424,29 @@ async def create_blind_box_display(cards: list[dict]) -> BytesIO:
                 TEMPLATE_HEIGHT // 2,
             )
 
-    bottom_width = TEMPLATE_WIDTH * 2 + CARD_GAP
-    bottom_start = (top_width - bottom_width) // 2
+    # Second row: 2 centered cards
+    bottom_width = (
+        TEMPLATE_WIDTH * 2
+        + CARD_GAP
+    )
+
+    bottom_start = (
+        top_width - bottom_width
+    ) // 2
 
     for index in range(2):
-        x = bottom_start + index * (TEMPLATE_WIDTH + CARD_GAP)
+
+        x = (
+            bottom_start
+            + index * (TEMPLATE_WIDTH + CARD_GAP)
+        )
+
         display.alpha_composite(
             images[index + 3],
-            (x, TEMPLATE_HEIGHT + ROW_GAP),
+            (
+                x,
+                TEMPLATE_HEIGHT + ROW_GAP,
+            ),
         )
 
         if index == 0:
@@ -250,13 +457,26 @@ async def create_blind_box_display(cards: list[dict]) -> BytesIO:
             )
 
     output = BytesIO()
-    display.save(output, format="PNG", optimize=True)
+
+    display.save(
+        output,
+        format="PNG",
+        optimize=True,
+    )
+
     output.seek(0)
+
     return output
 
 
+# --------------------------------------------------
+# CLAIM WEEKLY REWARDS
+# --------------------------------------------------
+
 def claim_rewards(user_id: int):
+
     with get_connection() as connection:
+
         pending = connection.execute(
             """
             SELECT reward_id, reward_type, amount, task_id
@@ -281,10 +501,19 @@ def claim_rewards(user_id: int):
             for reward in pending
         )
 
-        epic_card = choose_new_epic(connection, user_id) if has_grand else None
+        epic_card = (
+            choose_new_epic(connection, user_id)
+            if has_grand
+            else None
+        )
 
-        total_glimmers = task_glimmers + (
-            WEEKLY_GRAND_GLIMMERS if has_grand else 0
+        total_glimmers = (
+            task_glimmers
+            + (
+                WEEKLY_GRAND_GLIMMERS
+                if has_grand
+                else 0
+            )
         )
 
         if total_glimmers:
@@ -293,7 +522,8 @@ def claim_rewards(user_id: int):
                 INSERT INTO balances (user_id, glimmers)
                 VALUES (?, ?)
                 ON CONFLICT(user_id)
-                DO UPDATE SET glimmers = balances.glimmers + excluded.glimmers
+                DO UPDATE SET
+                    glimmers = balances.glimmers + excluded.glimmers
                 """,
                 (user_id, total_glimmers),
             )
@@ -316,7 +546,8 @@ def claim_rewards(user_id: int):
                 VALUES (?, 1)
                 ON CONFLICT(user_id)
                 DO UPDATE SET quantity = blind_boxes.quantity + 1
-                """
+                """,
+                (user_id,),
             )
 
         connection.execute(
@@ -330,28 +561,26 @@ def claim_rewards(user_id: int):
 
     return {
         "task_glimmers": task_glimmers,
-        "grand_glimmers": WEEKLY_GRAND_GLIMMERS if has_grand else 0,
+        "grand_glimmers": (
+            WEEKLY_GRAND_GLIMMERS
+            if has_grand
+            else 0
+        ),
         "total_glimmers": total_glimmers,
         "epic": epic_card,
         "blind_boxes": 1 if has_grand else 0,
     }
 
 
-def add_blind_box_cards(user_id: int, cards: list[dict]):
-    with get_connection() as connection:
-        for card in cards:
-            connection.execute(
-                """
-                INSERT INTO bag (user_id, card_id, quantity)
-                VALUES (?, ?, 1)
-                ON CONFLICT(user_id, card_id)
-                DO UPDATE SET quantity = bag.quantity + 1
-                """,
-                (user_id, int(card["id"])),
-            )
+# --------------------------------------------------
+# REWARD EMBED
+# --------------------------------------------------
 
+def build_reward_embed(
+    user: discord.User | discord.Member,
+    pending,
+):
 
-def build_reward_embed(user: discord.User | discord.Member, pending):
     task_total = sum(
         reward["amount"]
         for reward in pending
@@ -373,23 +602,29 @@ def build_reward_embed(user: discord.User | discord.Member, pending):
     ]
 
     if task_total:
-        lines.append(f"+ **{task_total:,}** {GLIMMER_EMOTE}")
+        lines.append(
+            f"+ **{task_total:,}** {GLIMMER_EMOTE}"
+        )
 
     if has_grand:
-        lines.extend([
-            "",
-            "**Weekly Grand Reward**",
-            f"+ **{WEEKLY_GRAND_GLIMMERS:,}** {GLIMMER_EMOTE}",
-            f"+ **1 Blind Box** {MAGIC_EMOTE}",
-            "+ **1 NEW Epic card**",
-        ])
+        lines.extend(
+            [
+                "",
+                "**Weekly Grand Reward**",
+                f"+ **{WEEKLY_GRAND_GLIMMERS:,}** {GLIMMER_EMOTE}",
+                f"+ **1 Blind Box** {MAGIC_EMOTE}",
+                "+ **1 NEW Epic card**",
+            ]
+        )
 
-    lines.extend([
-        "",
-        "✦ ───── ⋆⋅☆⋅⋆ ───── ✦",
-        "",
-        "-# ✧ Claim everything waiting for you.",
-    ])
+    lines.extend(
+        [
+            "",
+            "✦ ───── ⋆⋅☆⋅⋆ ───── ✦",
+            "",
+            "-# ✧ Claim everything waiting for you.",
+        ]
+    )
 
     return discord.Embed(
         description="\n".join(lines),
@@ -397,7 +632,12 @@ def build_reward_embed(user: discord.User | discord.Member, pending):
     )
 
 
+# --------------------------------------------------
+# REWARDS VIEW
+# --------------------------------------------------
+
 class RewardsView(discord.ui.View):
+
     def __init__(self, user_id: int):
         super().__init__(timeout=120)
         self.user_id = user_id
@@ -412,6 +652,7 @@ class RewardsView(discord.ui.View):
         interaction: discord.Interaction,
         button: discord.ui.Button,
     ):
+
         if interaction.user.id != self.user_id:
             await interaction.response.send_message(
                 embed=discord.Embed(
@@ -425,6 +666,7 @@ class RewardsView(discord.ui.View):
         await interaction.response.defer()
 
         try:
+
             result = await asyncio.to_thread(
                 claim_rewards,
                 interaction.user.id,
@@ -465,12 +707,16 @@ class RewardsView(discord.ui.View):
                 )
 
             if result["blind_boxes"]:
-                lines.append(f"+ **1 Blind Box** {MAGIC_EMOTE}")
+                lines.append(
+                    f"+ **1 Blind Box** {MAGIC_EMOTE}"
+                )
 
-            lines.extend([
-                "",
-                "✦ ───── ⋆⋅☆⋅⋆ ───── ✦",
-            ])
+            lines.extend(
+                [
+                    "",
+                    "✦ ───── ⋆⋅☆⋅⋆ ───── ✦",
+                ]
+            )
 
             button.disabled = True
 
@@ -485,16 +731,29 @@ class RewardsView(discord.ui.View):
         except Exception:
             await interaction.followup.send(
                 embed=discord.Embed(
-                    description="✦ Something went wrong while claiming your rewards. Please try again.",
+                    description=(
+                        "✦ Something went wrong while claiming "
+                        "your rewards. Please try again."
+                    ),
                     color=EMBED_COLOR,
                 ),
                 ephemeral=True,
             )
 
 
+# --------------------------------------------------
+# BLIND BOX CLAIM VIEW
+# --------------------------------------------------
+
 class BlindBoxView(discord.ui.View):
-    def __init__(self, user_id: int, cards: list[dict]):
+
+    def __init__(
+        self,
+        user_id: int,
+        cards: list[dict],
+    ):
         super().__init__(timeout=120)
+
         self.user_id = user_id
         self.cards = cards
         self.claimed = False
@@ -509,6 +768,7 @@ class BlindBoxView(discord.ui.View):
         interaction: discord.Interaction,
         button: discord.ui.Button,
     ):
+
         if interaction.user.id != self.user_id:
             await interaction.response.send_message(
                 embed=discord.Embed(
@@ -534,6 +794,7 @@ class BlindBoxView(discord.ui.View):
         self.claimed = True
 
         try:
+
             await asyncio.to_thread(
                 add_blind_box_cards,
                 self.user_id,
@@ -550,36 +811,59 @@ class BlindBoxView(discord.ui.View):
 
             await interaction.followup.send(
                 embed=discord.Embed(
-                    description="✦ Your 5 Blind Box cards have been added to your Bag.",
+                    description=(
+                        "✦ Your 5 Blind Box cards have been "
+                        "added to your Bag."
+                    ),
                     color=EMBED_COLOR,
                 ),
                 ephemeral=True,
             )
 
         except Exception:
+
             self.claimed = False
 
             await interaction.followup.send(
                 embed=discord.Embed(
-                    description="✦ Something went wrong while adding your cards. Please try again.",
+                    description=(
+                        "✦ Something went wrong while adding "
+                        "your cards. Please try again."
+                    ),
                     color=EMBED_COLOR,
                 ),
                 ephemeral=True,
             )
 
 
+# --------------------------------------------------
+# REWARDS COG
+# --------------------------------------------------
+
 class Rewards(commands.Cog):
+
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+
+    # --------------------------------------------------
+    # /REWARDS
+    # --------------------------------------------------
 
     @app_commands.command(
         name="rewards",
         description="View and claim your waiting rewards.",
     )
-    async def rewards(self, interaction: discord.Interaction):
-        await interaction.response.defer(thinking=True)
+    async def rewards(
+        self,
+        interaction: discord.Interaction,
+    ):
+
+        await interaction.response.defer(
+            thinking=True
+        )
 
         try:
+
             pending = await asyncio.to_thread(
                 get_pending_rewards,
                 interaction.user.id,
@@ -588,37 +872,59 @@ class Rewards(commands.Cog):
             if not pending:
                 await interaction.edit_original_response(
                     embed=discord.Embed(
-                        description="✦ You have no rewards waiting right now.",
+                        description=(
+                            "✦ You have no rewards waiting right now."
+                        ),
                         color=EMBED_COLOR,
                     )
                 )
                 return
 
             await interaction.edit_original_response(
-                embed=build_reward_embed(interaction.user, pending),
+                embed=build_reward_embed(
+                    interaction.user,
+                    pending,
+                ),
                 view=RewardsView(interaction.user.id),
             )
 
         except Exception:
             await interaction.edit_original_response(
-                content="Something went wrong while checking your rewards. Please try again.",
+                content=(
+                    "Something went wrong while checking "
+                    "your rewards. Please try again."
+                ),
                 embed=None,
             )
+
+    # --------------------------------------------------
+    # /BLINDBOX
+    # --------------------------------------------------
 
     @app_commands.command(
         name="blindbox",
         description="Open a Blind Box.",
     )
-    async def blindbox(self, interaction: discord.Interaction):
-        await interaction.response.defer(thinking=True)
+    async def blindbox(
+        self,
+        interaction: discord.Interaction,
+    ):
+
+        await interaction.response.defer(
+            thinking=True
+        )
 
         try:
-            removed = await asyncio.to_thread(
-                remove_blind_box,
+
+            # Select current uploaded cards and consume
+            # one Blind Box only when eligible cards exist.
+            result = await asyncio.to_thread(
+                choose_blind_box_cards,
                 interaction.user.id,
             )
 
-            if not removed:
+            if result["status"] == "no_box":
+
                 await interaction.delete_original_response()
 
                 await interaction.followup.send(
@@ -630,9 +936,31 @@ class Rewards(commands.Cog):
                 )
                 return
 
-            cards = choose_blind_box_cards()
-            view = BlindBoxView(interaction.user.id, cards)
+            if result["status"] == "empty_pool":
 
+                await interaction.delete_original_response()
+
+                await interaction.followup.send(
+                    embed=discord.Embed(
+                        description=(
+                            "✦ The Blind Box card pool is currently empty. "
+                            "Please try again later. Your Blind Box "
+                            "has not been consumed."
+                        ),
+                        color=EMBED_COLOR,
+                    ),
+                    ephemeral=True,
+                )
+                return
+
+            cards = result["cards"]
+
+            view = BlindBoxView(
+                interaction.user.id,
+                cards,
+            )
+
+            # Animation frame 1
             await interaction.edit_original_response(
                 embed=discord.Embed().set_image(
                     url=BLIND_BOX_FRAMES[0]
@@ -640,6 +968,8 @@ class Rewards(commands.Cog):
             )
 
             await asyncio.sleep(5)
+
+            # Animation frame 2
             await interaction.edit_original_response(
                 embed=discord.Embed().set_image(
                     url=BLIND_BOX_FRAMES[1]
@@ -647,6 +977,8 @@ class Rewards(commands.Cog):
             )
 
             await asyncio.sleep(5)
+
+            # Animation frame 3
             await interaction.edit_original_response(
                 embed=discord.Embed().set_image(
                     url=BLIND_BOX_FRAMES[2]
@@ -654,6 +986,8 @@ class Rewards(commands.Cog):
             )
 
             await asyncio.sleep(5)
+
+            # Animation frame 4
             await interaction.edit_original_response(
                 embed=discord.Embed().set_image(
                     url=BLIND_BOX_FRAMES[3]
@@ -662,10 +996,13 @@ class Rewards(commands.Cog):
 
             await asyncio.sleep(5)
 
+            # Generate the five-card reveal.
             image = await create_blind_box_display(cards)
 
             await interaction.edit_original_response(
-                embed=discord.Embed(color=EMBED_COLOR).set_image(
+                embed=discord.Embed(
+                    color=EMBED_COLOR
+                ).set_image(
                     url="attachment://blind_box_cards.png"
                 ),
                 attachments=[
@@ -678,14 +1015,29 @@ class Rewards(commands.Cog):
             )
 
         except Exception:
+
             await interaction.edit_original_response(
-                content="Something went wrong while opening your Blind Box. Please contact staff before trying again.",
+                content=(
+                    "Something went wrong while opening "
+                    "your Blind Box. Please contact staff "
+                    "before trying again."
+                ),
                 embed=None,
                 attachments=[],
                 view=None,
             )
 
 
+# --------------------------------------------------
+# SETUP
+# --------------------------------------------------
+
 async def setup(bot: commands.Bot):
-    await asyncio.to_thread(initialize_rewards_database)
-    await bot.add_cog(Rewards(bot))
+
+    await asyncio.to_thread(
+        initialize_rewards_database
+    )
+
+    await bot.add_cog(
+        Rewards(bot)
+    )
