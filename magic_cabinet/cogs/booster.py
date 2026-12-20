@@ -1,3 +1,4 @@
+
 """Magic Cabinet booster system."""
 
 import asyncio
@@ -13,17 +14,40 @@ from magic_cabinet.database import get_connection
 EMBED_COLOR = discord.Color.from_str("#4E0017")
 GLIMMER_EMOTE = "<:glimmer:1554842064464773172>"
 
-HEADER_URL = (
-    "https://raw.githubusercontent.com/"
-    "shibu246800/Yeosang-s-magic-cabinet-/"
-    "refs/heads/main/magic_cabinet/cogs/profile/"
-    "Untitled13_20261005093624.jpg"
-)
-
 BOOSTER_DURATION = timedelta(hours=24)
 DAILY_TICKET_LIFETIME = timedelta(hours=24)
 MAX_DAILY_ACTIVATIONS = 2
 
+
+# ============================================================
+# SHOP ARTWORK
+# ============================================================
+
+SHOP_IMAGES = [
+    "https://raw.githubusercontent.com/shibu246800/Yeosang-s-magic-cabinet-/refs/heads/main/magic_cabinet/cogs/profile/file_00000000c7ec8211aef4f0c7daeb5254.png",
+
+    "https://raw.githubusercontent.com/shibu246800/Yeosang-s-magic-cabinet-/refs/heads/main/magic_cabinet/cogs/profile/file_0000000001a881fa832dc33aafd1b3d6.png",
+
+    "https://raw.githubusercontent.com/shibu246800/Yeosang-s-magic-cabinet-/refs/heads/main/magic_cabinet/cogs/profile/file_000000002810821190c4a9b5d7dd0ccb.png",
+
+    "https://raw.githubusercontent.com/shibu246800/Yeosang-s-magic-cabinet-/refs/heads/main/magic_cabinet/cogs/profile/file_000000008ea88211aed63fc75d5b57c6.png",
+
+    "https://raw.githubusercontent.com/shibu246800/Yeosang-s-magic-cabinet-/refs/heads/main/magic_cabinet/cogs/profile/file_00000000b35481fa8d0efd9ade8b13ad.png",
+
+    "https://raw.githubusercontent.com/shibu246800/Yeosang-s-magic-cabinet-/refs/heads/main/magic_cabinet/cogs/profile/file_000000008e6482119f218401a37ca694.png",
+]
+
+FOOTER_URL = (
+    "https://raw.githubusercontent.com/"
+    "shibu246800/Yeosang-s-magic-cabinet-/"
+    "refs/heads/main/magic_cabinet/cogs/profile/"
+    "Untitled4_20261219174501.png"
+)
+
+
+# ============================================================
+# BOOSTER CONFIGURATION
+# ============================================================
 
 BOOSTERS = {
     "sunflare": {
@@ -33,6 +57,7 @@ BOOSTERS = {
         "price": 30000,
         "uses": None,
     },
+
     "moonveil": {
         "name": "Moonveil",
         "emote": "<:moonveil:1556516914539532288>",
@@ -40,6 +65,7 @@ BOOSTERS = {
         "price": 40000,
         "uses": 10,
     },
+
     "starbox": {
         "name": "Starbox",
         "emote": "<:starbox:1556516943232499782>",
@@ -50,6 +76,7 @@ BOOSTERS = {
         "price": 50000,
         "uses": 1,
     },
+
     "glimmerfall": {
         "name": "Glimmerfall",
         "emote": "<:glimmerfall:1556516968306053230>",
@@ -60,6 +87,7 @@ BOOSTERS = {
         "price": 10000,
         "uses": None,
     },
+
     "dreamstep": {
         "name": "Dreamstep",
         "emote": "<:dreamstep:1556516993803354195>",
@@ -70,10 +98,15 @@ BOOSTERS = {
 }
 
 
+# ============================================================
+# DATABASE INITIALIZATION
+# ============================================================
+
 def initialize_booster_database():
     """Create booster tables and safely migrate existing tables."""
 
     with get_connection() as connection:
+
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS booster_tickets (
@@ -140,7 +173,6 @@ def initialize_booster_database():
                 """
             )
 
-        # FIX: Add the missing booster_id column to older databases.
         if "booster_id" not in log_columns:
             connection.execute(
                 """
@@ -149,7 +181,6 @@ def initialize_booster_database():
                 """
             )
 
-            # Restore booster IDs from the original ticket records.
             connection.execute(
                 """
                 UPDATE booster_activation_log
@@ -178,7 +209,12 @@ def initialize_booster_database():
         )
 
 
+# ============================================================
+# DATABASE FUNCTIONS
+# ============================================================
+
 def get_glimmers(user_id: int) -> int:
+
     with get_connection() as connection:
         row = connection.execute(
             """
@@ -197,9 +233,11 @@ def purchase_booster(
     booster_id: str,
     price: int,
 ) -> bool:
+
     now = datetime.now(timezone.utc)
 
     with get_connection() as connection:
+
         cursor = connection.execute(
             """
             UPDATE balances
@@ -230,10 +268,12 @@ def purchase_booster(
 
 
 def get_available_tickets(user_id: int):
+
     now = datetime.now(timezone.utc)
     daily_cutoff = (now - DAILY_TICKET_LIFETIME).isoformat()
 
     with get_connection() as connection:
+
         rows = connection.execute(
             """
             SELECT ticket_id, booster_id, source
@@ -256,9 +296,11 @@ def get_available_tickets(user_id: int):
 
 
 def get_active_boosters(user_id: int):
+
     now = datetime.now(timezone.utc).isoformat()
 
     with get_connection() as connection:
+
         rows = connection.execute(
             """
             SELECT
@@ -289,9 +331,11 @@ def get_active_boosters(user_id: int):
 
 
 def get_daily_source_activation_counts(user_id: int) -> dict:
+
     today = datetime.now(timezone.utc).date().isoformat()
 
     with get_connection() as connection:
+
         rows = connection.execute(
             """
             SELECT source, COUNT(*) AS activation_count
@@ -313,11 +357,14 @@ def get_daily_source_activation_counts(user_id: int) -> dict:
 
 
 def get_activation_data(user_id: int):
+
     today = datetime.now(timezone.utc).date().isoformat()
     now = datetime.now(timezone.utc)
+
     daily_cutoff = (now - DAILY_TICKET_LIFETIME).isoformat()
 
     with get_connection() as connection:
+
         count_rows = connection.execute(
             """
             SELECT source, COUNT(*) AS activation_count
@@ -371,11 +418,14 @@ def activate_ticket(
 
     now = datetime.now(timezone.utc)
     expires_at = now + BOOSTER_DURATION
+
     today = now.date().isoformat()
     daily_cutoff = (now - DAILY_TICKET_LIFETIME).isoformat()
+
     uses = BOOSTERS[booster_id]["uses"]
 
     with get_connection() as connection:
+
         ticket = connection.execute(
             """
             SELECT received_at
@@ -472,37 +522,43 @@ def activate_ticket(
     return expires_at
 
 
+# ============================================================
+# PURCHASE CONFIRMATION
+# ============================================================
+
 class ConfirmPurchaseView(discord.ui.View):
 
     def __init__(self, user_id: int, booster_id: str):
+
         super().__init__(timeout=60)
+
         self.user_id = user_id
         self.booster_id = booster_id
 
     @discord.ui.button(
         label="Confirm Purchase",
         style=discord.ButtonStyle.success,
+        row=0,
     )
     async def confirm(
         self,
         interaction: discord.Interaction,
         button: discord.ui.Button,
     ):
+
         if interaction.user.id != self.user_id:
+
             await interaction.response.send_message(
-                "This purchase confirmation belongs to another player.",
-                ephemeral=True,
+                "This purchase confirmation belongs to another player."
             )
             return
 
-        await interaction.response.defer(
-            thinking=True,
-            ephemeral=True,
-        )
+        await interaction.response.defer(thinking=True)
 
         booster = BOOSTERS[self.booster_id]
 
         try:
+
             success = await asyncio.to_thread(
                 purchase_booster,
                 self.user_id,
@@ -511,6 +567,7 @@ class ConfirmPurchaseView(discord.ui.View):
             )
 
         except Exception as error:
+
             print(f"[BOOSTER PURCHASE] Turso error: {error}")
 
             await interaction.edit_original_response(
@@ -526,6 +583,7 @@ class ConfirmPurchaseView(discord.ui.View):
             return
 
         if not success:
+
             await interaction.edit_original_response(
                 embed=discord.Embed(
                     description=(
@@ -556,24 +614,36 @@ class ConfirmPurchaseView(discord.ui.View):
         )
 
 
+# ============================================================
+# INDIVIDUAL SHOP BUTTONS
+# ============================================================
+
 class ShopButton(discord.ui.Button):
 
-    def __init__(self, user_id: int, booster_id: str):
+    def __init__(
+        self,
+        user_id: int,
+        booster_id: str,
+        row: int,
+    ):
+
         booster = BOOSTERS[booster_id]
 
         super().__init__(
             label=f"Buy {booster['name']}",
             style=discord.ButtonStyle.secondary,
+            row=row,
         )
 
         self.user_id = user_id
         self.booster_id = booster_id
 
     async def callback(self, interaction: discord.Interaction):
+
         if interaction.user.id != self.user_id:
+
             await interaction.response.send_message(
-                "This shop belongs to another player.",
-                ephemeral=True,
+                "This shop belongs to another player."
             )
             return
 
@@ -599,25 +669,53 @@ class ShopButton(discord.ui.Button):
                 self.user_id,
                 self.booster_id,
             ),
-            ephemeral=True,
         )
 
+
+# ============================================================
+# SHOP VIEW
+# ============================================================
 
 class ShopView(discord.ui.View):
 
     def __init__(self, user_id: int):
+
         super().__init__(timeout=300)
 
-        for booster_id in BOOSTERS:
-            self.add_item(ShopButton(user_id, booster_id))
+        # Two buttons per row make each button wider.
+        # Original secondary style and labels are preserved.
 
+        button_layout = [
+            ("sunflare", 0),
+            ("moonveil", 0),
+            ("starbox", 1),
+            ("glimmerfall", 1),
+            ("dreamstep", 2),
+        ]
+
+        for booster_id, row in button_layout:
+
+            self.add_item(
+                ShopButton(
+                    user_id=user_id,
+                    booster_id=booster_id,
+                    row=row,
+                )
+            )
+
+
+# ============================================================
+# ACTIVATION VIEW
+# ============================================================
 
 class ActivateView(discord.ui.View):
 
     def __init__(self, user_id: int, tickets: list):
+
         super().__init__(timeout=60)
 
         for ticket_id, booster_id, source in tickets:
+
             booster = BOOSTERS.get(booster_id)
 
             if booster is None:
@@ -635,47 +733,58 @@ class ActivateView(discord.ui.View):
                 booster_id=booster_id,
                 source=source,
             ):
+
                 if interaction.user.id != user_id:
+
                     await interaction.response.send_message(
-                        "These Booster Tickets belong to another player.",
-                        ephemeral=True,
+                        "These Booster Tickets belong to another player."
                     )
                     return
 
-                await interaction.response.defer(
-                    thinking=True,
-                    ephemeral=True,
-                )
+                await interaction.response.defer(thinking=True)
 
                 try:
+
                     counts = await asyncio.to_thread(
                         get_daily_source_activation_counts,
                         user_id,
                     )
 
                     total_count = counts["daily"] + counts["shop"]
-                    source_limit = 1 if source == "daily" else 2
+
+                    source_limit = (
+                        1 if source == "daily" else 2
+                    )
 
                     if total_count >= MAX_DAILY_ACTIVATIONS:
+
                         message = (
                             "✦ You have already activated "
                             "**2 boosters today**."
                         )
+
                     elif counts[source] >= source_limit:
+
                         if source == "daily":
+
                             message = (
                                 "✦ You have already activated "
                                 "your daily Booster today."
                             )
+
                         else:
+
                             message = (
                                 "✦ You have already activated "
                                 "2 bought Boosters today."
                             )
+
                     else:
+
                         message = None
 
                     if message:
+
                         await interaction.edit_original_response(
                             embed=discord.Embed(
                                 description=message,
@@ -694,6 +803,7 @@ class ActivateView(discord.ui.View):
                     )
 
                     if expires_at is None:
+
                         await interaction.edit_original_response(
                             embed=discord.Embed(
                                 description=(
@@ -724,7 +834,10 @@ class ActivateView(discord.ui.View):
                     )
 
                 except Exception as error:
-                    print(f"[BOOSTER ACTIVATION] Turso error: {error}")
+
+                    print(
+                        f"[BOOSTER ACTIVATION] Turso error: {error}"
+                    )
 
                     await interaction.edit_original_response(
                         embed=discord.Embed(
@@ -741,9 +854,14 @@ class ActivateView(discord.ui.View):
             self.add_item(button)
 
 
+# ============================================================
+# BOOSTER SHOP COMMAND
+# ============================================================
+
 class Booster(commands.GroupCog, name="booster"):
 
     def __init__(self, bot: commands.Bot):
+
         self.bot = bot
 
     @app_commands.command(
@@ -751,43 +869,48 @@ class Booster(commands.GroupCog, name="booster"):
         description="Browse and purchase Booster Tickets.",
     )
     async def shop(self, interaction: discord.Interaction):
-        description = (
-            "✦ ───── ⋆⋅☆⋅⋆ ───── ✦\n\n"
-            "**Booster Tickets**\n\n"
-            "-# ✧ Each activated booster lasts 24 hours.\n"
-            "-# ✧ You can activate **2 boosters per UTC day**.\n"
-            "-# ✧ Maximum **1 daily** Booster activation.\n"
-            "-# ✧ Maximum **2 shop** Booster activations.\n"
-            "-# ✧ Daily tickets expire 24 hours after `/daily`.\n"
-            "-# ✧ Shop tickets do not expire before activation.\n"
-            "-# ✧ Buying a ticket does not activate it.\n\n"
-        )
 
-        for booster in BOOSTERS.values():
-            description += (
-                f"{booster['emote']} **{booster['name']}**\n"
-                f"-# {booster['description']}\n"
-                f"{GLIMMER_EMOTE} **{booster['price']:,}**\n\n"
+        # Six artwork images in the exact requested sequence.
+        # No descriptions or price text on the shop display.
+
+        embeds = []
+
+        for image_url in SHOP_IMAGES:
+
+            embed = discord.Embed(
+                color=EMBED_COLOR,
             )
 
-        header = discord.Embed(color=EMBED_COLOR)
-        header.set_image(url=HEADER_URL)
+            embed.set_image(url=image_url)
+
+            embeds.append(embed)
+
+        # Decorative footer artwork.
+
+        footer_embed = discord.Embed(
+            color=EMBED_COLOR,
+        )
+
+        footer_embed.set_image(url=FOOTER_URL)
+
+        embeds.append(footer_embed)
+
+        # Public shop with all five purchase buttons.
 
         await interaction.response.send_message(
-            embeds=[
-                header,
-                discord.Embed(
-                    description=description,
-                    color=EMBED_COLOR,
-                ),
-            ],
+            embeds=embeds,
             view=ShopView(interaction.user.id),
         )
 
 
+# ============================================================
+# BOOSTER ACTIVATION COMMAND
+# ============================================================
+
 class Activate(commands.GroupCog, name="activate"):
 
     def __init__(self, bot: commands.Bot):
+
         self.bot = bot
 
     @app_commands.command(
@@ -795,31 +918,32 @@ class Activate(commands.GroupCog, name="activate"):
         description="Activate one of your Booster Tickets.",
     )
     async def boost(self, interaction: discord.Interaction):
+
         user_id = interaction.user.id
 
-        await interaction.response.defer(
-            thinking=True,
-            ephemeral=True,
-        )
+        await interaction.response.defer(thinking=True)
 
         try:
+
             counts, tickets = await asyncio.to_thread(
                 get_activation_data,
                 user_id,
             )
 
         except Exception as error:
+
             print(f"[ACTIVATE BOOST] Turso error: {error}")
 
             await interaction.followup.send(
-                "The Cabinet is temporarily unable to access your Booster records. Please try again.",
-                ephemeral=True,
+                "The Cabinet is temporarily unable to access "
+                "your Booster records. Please try again."
             )
             return
 
         total_count = counts["daily"] + counts["shop"]
 
         if total_count >= MAX_DAILY_ACTIVATIONS:
+
             await interaction.followup.send(
                 embed=discord.Embed(
                     description=(
@@ -833,11 +957,11 @@ class Activate(commands.GroupCog, name="activate"):
                     ),
                     color=EMBED_COLOR,
                 ),
-                ephemeral=True,
             )
             return
 
         if not tickets:
+
             await interaction.followup.send(
                 embed=discord.Embed(
                     description=(
@@ -850,14 +974,16 @@ class Activate(commands.GroupCog, name="activate"):
                     ),
                     color=EMBED_COLOR,
                 ),
-                ephemeral=True,
             )
             return
 
         available_buttons = []
 
         for ticket_id, booster_id, source in tickets:
-            source_limit = 1 if source == "daily" else 2
+
+            source_limit = (
+                1 if source == "daily" else 2
+            )
 
             if counts.get(source, 0) >= source_limit:
                 continue
@@ -870,6 +996,7 @@ class Activate(commands.GroupCog, name="activate"):
             )
 
         if not available_buttons:
+
             await interaction.followup.send(
                 embed=discord.Embed(
                     description=(
@@ -881,7 +1008,6 @@ class Activate(commands.GroupCog, name="activate"):
                     ),
                     color=EMBED_COLOR,
                 ),
-                ephemeral=True,
             )
             return
 
@@ -898,13 +1024,22 @@ class Activate(commands.GroupCog, name="activate"):
                 ),
                 color=EMBED_COLOR,
             ),
-            view=ActivateView(user_id, available_buttons),
-            ephemeral=True,
+            view=ActivateView(
+                user_id,
+                available_buttons,
+            ),
         )
 
 
+# ============================================================
+# SETUP
+# ============================================================
+
 async def setup(bot: commands.Bot):
-    await asyncio.to_thread(initialize_booster_database)
+
+    await asyncio.to_thread(
+        initialize_booster_database
+    )
 
     await bot.add_cog(Booster(bot))
     await bot.add_cog(Activate(bot))
