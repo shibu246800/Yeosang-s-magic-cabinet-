@@ -1,5 +1,5 @@
 
-"""Magic Cabinet card upload, bulk upload, edit and delete commands."""
+"""Magic Cabinet card upload, bulk upload, edit, delete and Legendary upload commands."""
 
 import os
 import io
@@ -144,7 +144,7 @@ async def upload_to_supabase(data, object_path, content_type):
                     f"({response.status}): {error}"
                 )
 
-        # Verify the uploaded artwork.
+        # Verify uploaded artwork.
 
         async with session.get(
             upload_url,
@@ -225,6 +225,26 @@ def get_card(card_id, collection_id):
         ).fetchone()
 
 
+def ensure_legendary_table():
+    """Create separate storage for Legendary cards."""
+
+    with get_connection() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS legendary_cards (
+                card_id TEXT PRIMARY KEY,
+                collection_id TEXT NOT NULL UNIQUE,
+                rarity TEXT NOT NULL
+                    CHECK (rarity = '★★★★★'),
+                vault TEXT NOT NULL
+                    CHECK (
+                        vault IN ('BB', 'GG', 'BG', 'EVENT')
+                    ),
+                image_url TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+
+
 # --------------------------------------------------
 # UPLOAD COG
 # --------------------------------------------------
@@ -265,7 +285,7 @@ class Upload(commands.Cog):
         return data, image_info
 
     # --------------------------------------------------
-    # BULK UPLOAD — SIX CARDS
+    # BULK UPLOAD — SIX REGULAR CARDS
     # --------------------------------------------------
 
     @app_commands.command(
@@ -361,9 +381,7 @@ class Upload(commands.Cog):
             (card_pic_6, card_id_6, rarity_6.value),
         ]
 
-        # ------------------------------------------
         # VALIDATE CARD IDS
-        # ------------------------------------------
 
         card_ids = [card[1] for card in cards]
 
@@ -379,9 +397,7 @@ class Upload(commands.Cog):
             )
             return
 
-        # ------------------------------------------
         # VALIDATE COLLECTION
-        # ------------------------------------------
 
         try:
             with get_connection() as conn:
@@ -449,8 +465,6 @@ class Upload(commands.Cog):
                     )
                     return
 
-                # Check rarity limits against the database.
-
                 for rarity, limit in RARITY_LIMITS.items():
 
                     incoming = sum(
@@ -481,9 +495,7 @@ class Upload(commands.Cog):
             )
             return
 
-        # ------------------------------------------
         # VALIDATE ALL SIX IMAGES
-        # ------------------------------------------
 
         prepared_cards = []
 
@@ -515,9 +527,7 @@ class Upload(commands.Cog):
                 ),
             })
 
-        # ------------------------------------------
         # UPLOAD ALL SIX TO SUPABASE
-        # ------------------------------------------
 
         uploaded_cards = []
 
@@ -534,8 +544,6 @@ class Upload(commands.Cog):
                 uploaded_cards.append(card)
 
         except Exception as error:
-
-            # Roll back successfully uploaded artwork.
 
             cleanup_errors = []
 
@@ -562,9 +570,7 @@ class Upload(commands.Cog):
             )
             return
 
-        # ------------------------------------------
         # REGISTER ALL SIX IN DATABASE
-        # ------------------------------------------
 
         try:
             with get_connection() as conn:
@@ -625,9 +631,7 @@ class Upload(commands.Cog):
             )
             return
 
-        # ------------------------------------------
         # SUCCESS EMBED
-        # ------------------------------------------
 
         embed = discord.Embed(
             title="Six Cards Uploaded Successfully!",
@@ -665,6 +669,268 @@ class Upload(commands.Cog):
             url=uploaded_cards[0]["image_url"]
         )
 
+        embed.set_footer(
+            text="Yeosang's Magic Cabinet"
+        )
+
+        await interaction.followup.send(
+            embed=embed
+        )
+
+    # --------------------------------------------------
+    # LEGENDARY COMMAND GROUP
+    # --------------------------------------------------
+
+    @app_commands.group(
+        name="legendary",
+        description="Manage Legendary collection cards."
+    )
+    async def legendary(
+        self,
+        interaction: discord.Interaction
+    ):
+        await interaction.response.send_message(
+            "Use `/legendary upload` to upload a Legendary card.",
+            ephemeral=True
+        )
+
+    # --------------------------------------------------
+    # LEGENDARY UPLOAD
+    # --------------------------------------------------
+
+    @legendary.command(
+        name="upload",
+        description="Upload a Legendary card to a collection."
+    )
+    @app_commands.describe(
+        collection_id="The registered collection ID.",
+        card_id="Manually assigned ID, e.g. LD_1.",
+        card_png="Upload the Legendary card artwork.",
+        rarity="Legendary rarity."
+    )
+    @app_commands.choices(
+        rarity=[
+            app_commands.Choice(
+                name="Legendary ★★★★★",
+                value="★★★★★"
+            )
+        ]
+    )
+    async def upload_legendary(
+        self,
+        interaction: discord.Interaction,
+        collection_id: str,
+        card_id: str,
+        card_png: discord.Attachment,
+        rarity: app_commands.Choice[str],
+    ):
+
+        # OWNER CHECK
+
+        if not self.is_owner(interaction):
+            await interaction.response.send_message(
+                "Only the bot owner can upload Legendary cards.",
+                ephemeral=True
+            )
+            return
+
+        await interaction.response.defer()
+
+        collection_id = collection_id.strip().upper()
+        card_id = card_id.strip().upper()
+
+        # VALIDATE FIELDS
+
+        if not collection_id:
+            await interaction.followup.send(
+                "Collection ID cannot be empty."
+            )
+            return
+
+        if (
+            not card_id.startswith("LD_")
+            or not card_id[3:].isdigit()
+            or int(card_id[3:]) <= 0
+        ):
+            await interaction.followup.send(
+                "Invalid Card ID. Use a format like `LD_1`, `LD_2`."
+            )
+            return
+
+        if rarity.value != "★★★★★":
+            await interaction.followup.send(
+                "Only Legendary rarity is accepted here."
+            )
+            return
+
+        # ENSURE LEGENDARY TABLE EXISTS
+
+        try:
+            ensure_legendary_table()
+
+        except Exception as error:
+            await interaction.followup.send(
+                f"Legendary table setup failed: {error}"
+            )
+            return
+
+        # VALIDATE COLLECTION AND DUPLICATES
+
+        try:
+            with get_connection() as conn:
+
+                collection = conn.execute(
+                    """
+                    SELECT collection_id, vault
+                    FROM collections
+                    WHERE UPPER(collection_id) = ?
+                    """,
+                    (collection_id,)
+                ).fetchone()
+
+                if not collection:
+                    await interaction.followup.send(
+                        f"Collection `{collection_id}` is not registered."
+                    )
+                    return
+
+                existing = conn.execute(
+                    """
+                    SELECT card_id, collection_id
+                    FROM legendary_cards
+                    WHERE card_id = ?
+                       OR collection_id = ?
+                    """,
+                    (card_id, collection_id)
+                ).fetchone()
+
+                if existing:
+                    await interaction.followup.send(
+                        "A Legendary card already exists for this "
+                        "collection, or this Card ID is already used."
+                    )
+                    return
+
+                selected_vault = collection["vault"]
+
+        except Exception as error:
+            await interaction.followup.send(
+                f"Legendary database validation failed: {error}"
+            )
+            return
+
+        # VALIDATE ARTWORK
+
+        checked = await self.check_image(
+            interaction,
+            card_png
+        )
+
+        if not checked:
+            return
+
+        data, image_info = checked
+        extension, content_type = image_info
+
+        object_path = (
+            f"{selected_vault}/{collection_id}/legendary/"
+            f"{card_id}.{extension}"
+        )
+
+        # UPLOAD ARTWORK TO SUPABASE
+
+        try:
+            image_url = await upload_to_supabase(
+                data,
+                object_path,
+                content_type
+            )
+
+        except Exception as error:
+            await interaction.followup.send(
+                f"Legendary artwork upload failed: {error}"
+            )
+            return
+
+        # REGISTER LEGENDARY CARD IN TURSO
+
+        try:
+            with get_connection() as conn:
+
+                conn.execute(
+                    """
+                    INSERT INTO legendary_cards (
+                        card_id,
+                        collection_id,
+                        rarity,
+                        vault,
+                        image_url,
+                        created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        card_id,
+                        collection_id,
+                        "★★★★★",
+                        selected_vault,
+                        image_url,
+                        datetime.now(timezone.utc).isoformat()
+                    )
+                )
+
+        except Exception as error:
+
+            try:
+                await delete_from_supabase(object_path)
+            except Exception as cleanup_error:
+                print(
+                    "[LEGENDARY CLEANUP ERROR]",
+                    repr(cleanup_error)
+                )
+
+            await interaction.followup.send(
+                f"Legendary registration failed: {error}\n"
+                "Uploaded artwork was cleaned up where possible."
+            )
+            return
+
+        # SUCCESS EMBED
+
+        embed = discord.Embed(
+            title="✦ Legendary Card Uploaded!",
+            description=(
+                "The Legendary artwork was uploaded and "
+                "its database record was registered successfully."
+            ),
+            color=EMBED_COLOR
+        )
+
+        embed.add_field(
+            name="Collection ID",
+            value=collection_id,
+            inline=True
+        )
+
+        embed.add_field(
+            name="Card ID",
+            value=card_id,
+            inline=True
+        )
+
+        embed.add_field(
+            name="Rarity",
+            value="★★★★★ Legendary",
+            inline=True
+        )
+
+        embed.add_field(
+            name="Vault",
+            value=selected_vault,
+            inline=True
+        )
+
+        embed.set_thumbnail(url=image_url)
         embed.set_footer(
             text="Yeosang's Magic Cabinet"
         )
@@ -802,7 +1068,7 @@ class Upload(commands.Cog):
             )
             return
 
-        # Remove old artwork after database update.
+        # REMOVE OLD ARTWORK AFTER DATABASE UPDATE
 
         try:
             old_object_path = get_object_path(
@@ -885,9 +1151,6 @@ class Upload(commands.Cog):
             object_path = get_object_path(
                 card["image_url"]
             )
-
-            # Remove image first.
-            # If this fails, keep the database row.
 
             await delete_from_supabase(object_path)
 
