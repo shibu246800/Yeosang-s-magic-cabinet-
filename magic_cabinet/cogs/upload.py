@@ -240,8 +240,7 @@ class Upload(commands.Cog):
     async def check_image(self, interaction, attachment):
         if attachment.size > MAX_IMAGE_SIZE:
             await interaction.followup.send(
-                f"{attachment.filename} is larger than 8 MB.",
-                ephemeral=True
+                f"{attachment.filename} is larger than 8 MB."
             )
             return None
 
@@ -250,8 +249,7 @@ class Upload(commands.Cog):
 
         except Exception:
             await interaction.followup.send(
-                f"I couldn't read {attachment.filename}.",
-                ephemeral=True
+                f"I couldn't read {attachment.filename}."
             )
             return None
 
@@ -260,8 +258,7 @@ class Upload(commands.Cog):
         if not image_info:
             await interaction.followup.send(
                 f"Unsupported image: {attachment.filename}. "
-                "Use JPEG, PNG, WEBP or GIF.",
-                ephemeral=True
+                "Use JPEG, PNG, WEBP or GIF."
             )
             return None
 
@@ -347,12 +344,11 @@ class Upload(commands.Cog):
 
         if not self.is_owner(interaction):
             await interaction.response.send_message(
-                "Only the bot owner can upload cards.",
-                ephemeral=True
+                "Only the bot owner can upload cards."
             )
             return
 
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer()
 
         selected_vault = vault.value
 
@@ -373,15 +369,13 @@ class Upload(commands.Cog):
 
         if any(card_id <= 0 for card_id in card_ids):
             await interaction.followup.send(
-                "Every Card ID must be a positive number.",
-                ephemeral=True
+                "Every Card ID must be a positive number."
             )
             return
 
         if len(set(card_ids)) != 6:
             await interaction.followup.send(
-                "Each card must have a different Card ID.",
-                ephemeral=True
+                "Each card must have a different Card ID."
             )
             return
 
@@ -404,16 +398,14 @@ class Upload(commands.Cog):
                 if not collection:
                     await interaction.followup.send(
                         "That collection isn't registered "
-                        "in the database.",
-                        ephemeral=True
+                        "in the database."
                     )
                     return
 
                 if collection["vault"] != selected_vault:
                     await interaction.followup.send(
                         "The selected vault doesn't match "
-                        "this collection.",
-                        ephemeral=True
+                        "this collection."
                     )
                     return
 
@@ -436,8 +428,7 @@ class Upload(commands.Cog):
 
                     await interaction.followup.send(
                         f"These Card IDs are already being used: "
-                        f"{used_ids}",
-                        ephemeral=True
+                        f"{used_ids}"
                     )
                     return
 
@@ -454,8 +445,7 @@ class Upload(commands.Cog):
                     await interaction.followup.send(
                         "This collection cannot accommodate "
                         "six more regular cards. "
-                        "It already contains regular cards.",
-                        ephemeral=True
+                        "It already contains regular cards."
                     )
                     return
 
@@ -481,15 +471,13 @@ class Upload(commands.Cog):
                     if existing + incoming > limit:
                         await interaction.followup.send(
                             f"The six selected rarities exceed "
-                            f"the collection limit for {rarity}.",
-                            ephemeral=True
+                            f"the collection limit for {rarity}."
                         )
                         return
 
         except Exception as error:
             await interaction.followup.send(
-                f"Database validation error: {error}",
-                ephemeral=True
+                f"Database validation error: {error}"
             )
             return
 
@@ -570,8 +558,7 @@ class Upload(commands.Cog):
             await interaction.followup.send(
                 f"Bulk upload failed: {error}"
                 f"{cleanup_text}\n"
-                "No card records were registered.",
-                ephemeral=True
+                "No card records were registered."
             )
             return
 
@@ -634,8 +621,7 @@ class Upload(commands.Cog):
             await interaction.followup.send(
                 f"Database registration failed: {error}"
                 f"{cleanup_text}\n"
-                "The uploaded artwork was cleaned up where possible.",
-                ephemeral=True
+                "The uploaded artwork was cleaned up where possible."
             )
             return
 
@@ -684,8 +670,7 @@ class Upload(commands.Cog):
         )
 
         await interaction.followup.send(
-            embed=embed,
-            ephemeral=True
+            embed=embed
         )
 
     # --------------------------------------------------
@@ -714,12 +699,11 @@ class Upload(commands.Cog):
 
         if not self.is_owner(interaction):
             await interaction.response.send_message(
-                "Only the bot owner can edit cards.",
-                ephemeral=True
+                "Only the bot owner can edit cards."
             )
             return
 
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer()
 
         checked = await self.check_image(
             interaction,
@@ -737,8 +721,7 @@ class Upload(commands.Cog):
 
             if not card:
                 await interaction.followup.send(
-                    "I couldn't find that card in this collection.",
-                    ephemeral=True
+                    "I couldn't find that card in this collection."
                 )
                 return
 
@@ -763,8 +746,7 @@ class Upload(commands.Cog):
 
                 if rarity_count >= RARITY_LIMITS[new_rarity]:
                     await interaction.followup.send(
-                        "That rarity has reached its collection limit.",
-                        ephemeral=True
+                        "That rarity has reached its collection limit."
                     )
                     return
 
@@ -785,8 +767,7 @@ class Upload(commands.Cog):
 
         except Exception as error:
             await interaction.followup.send(
-                f"Card edit failed: {error}",
-                ephemeral=True
+                f"Card edit failed: {error}"
             )
             return
 
@@ -817,8 +798,7 @@ class Upload(commands.Cog):
                 pass
 
             await interaction.followup.send(
-                f"Database update failed: {error}",
-                ephemeral=True
+                f"Database update failed: {error}"
             )
             return
 
@@ -863,8 +843,7 @@ class Upload(commands.Cog):
         embed.set_thumbnail(url=new_image_url)
 
         await interaction.followup.send(
-            embed=embed,
-            ephemeral=True
+            embed=embed
         )
 
     # --------------------------------------------------
@@ -888,20 +867,18 @@ class Upload(commands.Cog):
 
         if not self.is_owner(interaction):
             await interaction.response.send_message(
-                "Only the bot owner can delete cards.",
-                ephemeral=True
+                "Only the bot owner can delete cards."
             )
             return
 
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer()
 
         try:
             card = get_card(card_id, collection_id)
 
             if not card:
                 await interaction.followup.send(
-                    "I couldn't find that card in this collection.",
-                    ephemeral=True
+                    "I couldn't find that card in this collection."
                 )
                 return
 
@@ -928,8 +905,7 @@ class Upload(commands.Cog):
 
         except Exception as error:
             await interaction.followup.send(
-                f"Card deletion failed: {error}",
-                ephemeral=True
+                f"Card deletion failed: {error}"
             )
             return
 
@@ -953,8 +929,7 @@ class Upload(commands.Cog):
         )
 
         await interaction.followup.send(
-            embed=embed,
-            ephemeral=True
+            embed=embed
         )
 
 
