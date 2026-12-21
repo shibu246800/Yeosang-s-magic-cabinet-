@@ -27,6 +27,13 @@ RARITY_CHOICES = [
     app_commands.Choice(name="Limited ★★★★", value="★★★★"),
 ]
 
+LEGENDARY_RARITY_CHOICES = [
+    app_commands.Choice(
+        name="Legendary ★★★★★",
+        value="★★★★★"
+    )
+]
+
 VAULT_CHOICES = [
     app_commands.Choice(name="BB", value="BB"),
     app_commands.Choice(name="GG", value="GG"),
@@ -250,6 +257,14 @@ def ensure_legendary_table():
 # --------------------------------------------------
 
 class Upload(commands.Cog):
+
+    # Correct discord.py application command group.
+    # This creates /legendary and its nested commands.
+
+    legendary = app_commands.Group(
+        name="legendary",
+        description="Manage Legendary collection cards."
+    )
 
     def __init__(self, bot):
         self.bot = bot
@@ -678,24 +693,7 @@ class Upload(commands.Cog):
         )
 
     # --------------------------------------------------
-    # LEGENDARY COMMAND GROUP
-    # --------------------------------------------------
-
-    @app_commands.group(
-        name="legendary",
-        description="Manage Legendary collection cards."
-    )
-    async def legendary(
-        self,
-        interaction: discord.Interaction
-    ):
-        await interaction.response.send_message(
-            "Use `/legendary upload` to upload a Legendary card.",
-            ephemeral=True
-        )
-
-    # --------------------------------------------------
-    # LEGENDARY UPLOAD
+    # /LEGENDARY UPLOAD
     # --------------------------------------------------
 
     @legendary.command(
@@ -709,12 +707,7 @@ class Upload(commands.Cog):
         rarity="Legendary rarity."
     )
     @app_commands.choices(
-        rarity=[
-            app_commands.Choice(
-                name="Legendary ★★★★★",
-                value="★★★★★"
-            )
-        ]
+        rarity=LEGENDARY_RARITY_CHOICES
     )
     async def upload_legendary(
         self,
@@ -799,7 +792,7 @@ class Upload(commands.Cog):
                     SELECT card_id, collection_id
                     FROM legendary_cards
                     WHERE card_id = ?
-                       OR collection_id = ?
+                       OR UPPER(collection_id) = ?
                     """,
                     (card_id, collection_id)
                 ).fetchone()
@@ -940,7 +933,7 @@ class Upload(commands.Cog):
         )
 
     # --------------------------------------------------
-    # EDIT CARD
+    # EDIT REGULAR CARD
     # --------------------------------------------------
 
     @app_commands.command(
@@ -1113,7 +1106,7 @@ class Upload(commands.Cog):
         )
 
     # --------------------------------------------------
-    # DELETE CARD
+    # DELETE REGULAR CARD
     # --------------------------------------------------
 
     @app_commands.command(
