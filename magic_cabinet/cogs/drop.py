@@ -1,8 +1,8 @@
-
 """Drop command for Yeosang's Magic Cabinet.
 
 Loads uploaded cards from Turso automatically while retaining support for
 legacy cards stored in the Python data files.
+Includes persistent automatic cooldown reminders.
 """
 
 import asyncio
@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from magic_cabinet.card_display import create_card_strip
 from magic_cabinet.data.collections import COLLECTIONS
@@ -31,6 +31,9 @@ DROP_DURATION = 20
 # Owner cooldowns, applied after the 20-second drop ends.
 OWNER_CLAIM_COOLDOWN = 20 * 60
 OWNER_SKIP_COOLDOWN = 5 * 60
+
+# Cooldown reminder checking interval.
+REMINDER_CHECK_INTERVAL = 15
 
 OWNER_EMOTE = "<:owner_bag:1552939106731032646>"
 GLIMMER_EMOTE = "<:glimmer:1554842064464773172>"
@@ -84,6 +87,7 @@ VAULT_SERIES = {
 
 VALID_VAULTS = {"BB", "GG", "BG"}
 VALID_DROP_RARITIES = set(DROP_RATES)
+
 logger = logging.getLogger(__name__)
 
 
@@ -137,6 +141,7 @@ def _load_database_cards(selected_vaults: list[str]) -> list[dict]:
         return []
 
     placeholders = ", ".join("?" for _ in vaults)
+
     query = f"""
         SELECT
             c.card_id,
@@ -152,6 +157,7 @@ def _load_database_cards(selected_vaults: list[str]) -> list[dict]:
         WHERE c.vault IN ({placeholders})
           AND c.rarity IN (?, ?, ?, ?)
     """
+
     parameters = tuple(vaults) + tuple(DROP_RATES.keys())
 
     with get_connection() as connection:
@@ -172,6 +178,7 @@ def _load_database_cards(selected_vaults: list[str]) -> list[dict]:
 
         if rarity not in VALID_DROP_RARITIES:
             continue
+
         if vault not in vaults or not image_url:
             continue
 
@@ -199,6 +206,7 @@ def load_drop_pool(selected_vaults: list[str]) -> list[dict]:
     """Combine legacy and Turso cards, limited to the drop owner's vaults."""
 
     selected = set(selected_vaults) & VALID_VAULTS
+
     if not selected:
         return []
 
@@ -296,6 +304,7 @@ def get_collection(collection_id: str) -> dict:
 def get_collection_name(collection_id: str, card: dict | None = None) -> str:
     if card and card.get("collection_name"):
         return card["collection_name"]
+
     return get_collection(collection_id).get("name", "Unknown Collection")
 
 
@@ -309,6 +318,7 @@ def get_series(collection_id: str, card: dict | None = None) -> str:
         return collection["series"]
 
     vault = collection.get("vault", collection_id.split("_")[0])
+
     return VAULT_SERIES.get(vault, "Unknown Series")
 
 
@@ -326,6 +336,7 @@ def get_card_vault(card: dict) -> str:
 
     collection_id = card["collection_id"]
     collection = get_collection(collection_id)
+
     return collection.get("vault", collection_id.split("_")[0])
 
 
@@ -337,6 +348,7 @@ def get_rarity_reward(card: dict) -> int:
 
 def ensure_drop_cooldown_table():
     """Create the persistent cooldown table if it does not exist."""
+
     with get_connection() as connection:
         connection.execute(
             """
@@ -348,8 +360,24 @@ def ensure_drop_cooldown_table():
         )
 
 
+def ensure_drop_reminder_table():
+    """Create the persistent cooldown reminder table."""
+
+    with get_connection() as connection:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS drop_cooldown_reminders (
+                user_id INTEGER PRIMARY KEY,
+                channel_id INTEGER NOT NULL,
+                available_at INTEGER NOT NULL
+            )
+            """
+        )
+
+
 def get_drop_cooldown(user_id: int) -> int:
     """Return the remaining owner cooldown in seconds."""
+
     ensure_drop_cooldown_table()
 
     with get_connection() as connection:
@@ -368,8 +396,12 @@ def get_drop_cooldown(user_id: int) -> int:
     return max(0, int(row["available_at"]) - int(time.time()))
 
 
-def set_drop_cooldown(user_id: int, owner_claimed: bool):
-    """Save the owner's next available drop time in Turso."""
+def set_drop_cooldown(
+    user_id: int,
+    owner_claimed: bool,
+    channel_id: int,
+):
+    """Save the owner's cooldown and reminder in Turso."""
 
     cooldown = (
         OWNER_CLAIM_COOLDOWN
@@ -380,6 +412,7 @@ def set_drop_cooldown(user_id: int, owner_claimed: bool):
     available_at = int(time.time()) + cooldown
 
     ensure_drop_cooldown_table()
+    ensure_drop_reminder_table()
 
     with get_connection() as connection:
         connection.execute(
@@ -388,6 +421,57 @@ def set_drop_cooldown(user_id: int, owner_claimed: bool):
             VALUES (?, ?)
             ON CONFLICT(user_id)
             DO UPDATE SET available_at = excluded.available_at
+            """,
+            (user_id, available_at),
+        )
+
+        connection.execute(
+            """
+            INSERT INTO drop_cooldown_reminders
+                (user_id, channel_id, available_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id)
+            DO UPDATE SET
+                channel_id = excluded.channel_id,
+                available_at = excluded.available_at
+            """,
+            (user_id, channel_id, available_at),
+        )
+
+
+def get_due_drop_reminders() -> list[dict]:
+    """Return reminders whose cooldowns have expired."""
+
+    ensure_drop_reminder_table()
+
+    with get_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT user_id, channel_id, available_at
+            FROM drop_cooldown_reminders
+            WHERE available_at <= ?
+            """,
+            (int(time.time()),),
+        ).fetchall()
+
+    return [
+        {
+            "user_id": int(row["user_id"]),
+            "channel_id": int(row["channel_id"]),
+            "available_at": int(row["available_at"]),
+        }
+        for row in rows
+    ]
+
+
+def delete_drop_reminder(user_id: int, available_at: int):
+    """Delete only the reminder that was successfully delivered."""
+
+    with get_connection() as connection:
+        connection.execute(
+            """
+            DELETE FROM drop_cooldown_reminders
+            WHERE user_id = ? AND available_at = ?
             """,
             (user_id, available_at),
         )
@@ -552,6 +636,7 @@ def add_to_bag(
                 """,
                 (user_id, card_id, copies),
             )
+
             return copies, True
 
         new_quantity = row["quantity"] + copies
@@ -627,8 +712,6 @@ def process_claim_rewards(
 ) -> tuple[int, bool, int]:
     """Process a card claim and its rewards outside the Discord event loop."""
 
-    # Dreamstep gives the drop owner two copies of the selected card.
-    # It does not change the Glimmer reward.
     copies_to_add = 2 if is_owner and dreamstep else 1
 
     quantity, was_new = add_to_bag(
@@ -642,7 +725,6 @@ def process_claim_rewards(
     if is_owner:
         total_reward += DROP_OWNER_REWARD
 
-    # Glimmerfall doubles the complete normal claim reward.
     if has_active_glimmerfall(user_id):
         total_reward *= 2
 
@@ -654,7 +736,6 @@ def process_claim_rewards(
         record_weekly_progress(user_id, "new_cards", 1)
 
     return quantity, was_new, total_reward
-
 
 # ── Card formatting ────────────────────────────────────
 
@@ -792,7 +873,10 @@ class CardButton(discord.ui.Button):
                 if previous_choice == self.number:
                     await interaction.followup.send(
                         embed=discord.Embed(
-                            description=f"{OWNER_EMOTE} You are already claiming this card.",
+                            description=(
+                                f"{OWNER_EMOTE} You are already claiming "
+                                "this card."
+                            ),
                             color=CABINET_COLOR,
                         ),
                         ephemeral=True,
@@ -819,8 +903,6 @@ class CardButton(discord.ui.Button):
                 self.claimant = interaction.user
                 view.player_choices[user_id] = self.number
 
-                # Dreamstep is consumed only when the owner actually selects
-                # a card. Changing the selection does not consume another use.
                 if not view.dreamstep_triggered:
                     try:
                         dreamstep_consumed = await asyncio.to_thread(
@@ -844,18 +926,22 @@ class CardButton(discord.ui.Button):
 
 class CardDropView(discord.ui.View):
 
-    def __init__(self, cards: list[dict], owner_id: int):
+    def __init__(
+        self,
+        cards: list[dict],
+        owner_id: int,
+        channel_id: int,
+    ):
         super().__init__(timeout=DROP_DURATION)
 
         self.cards = cards
         self.owner_id = owner_id
+        self.channel_id = channel_id
         self.player_choices: dict[int, int] = {}
         self.expired = False
         self.message: discord.Message | None = None
         self.claim_lock = asyncio.Lock()
 
-        # True only after the owner successfully selects a card
-        # and an active Dreamstep use is consumed.
         self.dreamstep_triggered = False
 
         for number, card in enumerate(cards, start=1):
@@ -868,7 +954,6 @@ class CardDropView(discord.ui.View):
         return None
 
     async def on_timeout(self):
-        # Mark the drop closed and determine the owner's final choice.
         async with self.claim_lock:
             self.expired = True
 
@@ -883,13 +968,13 @@ class CardDropView(discord.ui.View):
                 for item in self.children
             )
 
-        # Start the owner's cooldown after the 20-second session.
-        # Other players' claims do not affect this decision.
+        # Save cooldown and reminder together.
         try:
             await asyncio.to_thread(
                 set_drop_cooldown,
                 self.owner_id,
                 owner_claimed,
+                self.channel_id,
             )
         except Exception:
             logger.exception(
@@ -902,7 +987,9 @@ class CardDropView(discord.ui.View):
             except discord.NotFound:
                 pass
             except discord.HTTPException:
-                logger.exception("Could not disable expired drop buttons.")
+                logger.exception(
+                    "Could not disable expired drop buttons."
+                )
 
             await self.send_results()
 
@@ -941,7 +1028,6 @@ class CardDropView(discord.ui.View):
             claimant = item.claimant
             is_owner = claimant.id == self.owner_id
 
-            # Dreamstep applies only to the owner's final selected card.
             owner_gets_dreamstep = (
                 is_owner and self.dreamstep_triggered
             )
@@ -1041,6 +1127,99 @@ class Drop(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
+    async def cog_load(self):
+        ensure_drop_cooldown_table()
+        ensure_drop_reminder_table()
+
+        if not self.cooldown_reminder.is_running():
+            self.cooldown_reminder.start()
+
+    async def cog_unload(self):
+        self.cooldown_reminder.cancel()
+
+    @tasks.loop(seconds=REMINDER_CHECK_INTERVAL)
+    async def cooldown_reminder(self):
+        """Send automatic reminders when owner cooldowns expire."""
+
+        try:
+            reminders = await asyncio.to_thread(
+                get_due_drop_reminders
+            )
+
+            for reminder in reminders:
+                user_id = reminder["user_id"]
+                channel_id = reminder["channel_id"]
+                available_at = reminder["available_at"]
+
+                # Ignore stale reminders if a newer cooldown exists.
+                current_remaining = await asyncio.to_thread(
+                    get_drop_cooldown,
+                    user_id,
+                )
+
+                if current_remaining > 0:
+                    continue
+
+                channel = self.bot.get_channel(channel_id)
+
+                if channel is None:
+                    try:
+                        channel = await self.bot.fetch_channel(channel_id)
+                    except discord.NotFound:
+                        logger.warning(
+                            "Reminder channel %s no longer exists.",
+                            channel_id,
+                        )
+                        continue
+                    except discord.HTTPException:
+                        logger.exception(
+                            "Could not fetch reminder channel %s.",
+                            channel_id,
+                        )
+                        continue
+
+                try:
+                    await channel.send(
+                        content=(
+                            f"🔔 <@{user_id}>\n\n"
+                            "The Magic Master is calling! "
+                            "Your cooldown has ended. ✨\n\n"
+                            "You can now use `/drop` again! ♡"
+                        ),
+                        allowed_mentions=discord.AllowedMentions(
+                            users=True,
+                            roles=False,
+                            everyone=False,
+                        ),
+                    )
+
+                    await asyncio.to_thread(
+                        delete_drop_reminder,
+                        user_id,
+                        available_at,
+                    )
+
+                except discord.Forbidden:
+                    logger.warning(
+                        "Missing permission to send reminder in channel %s.",
+                        channel_id,
+                    )
+
+                except discord.HTTPException:
+                    logger.exception(
+                        "Could not send cooldown reminder to %s.",
+                        user_id,
+                    )
+
+        except Exception:
+            logger.exception(
+                "Cooldown reminder background task failed."
+            )
+
+    @cooldown_reminder.before_loop
+    async def before_cooldown_reminder(self):
+        await self.bot.wait_until_ready()
+
     @app_commands.command(
         name="drop",
         description="Drop three cards from the Magic Cabinet.",
@@ -1081,7 +1260,8 @@ class Drop(commands.Cog):
 
             if not allowed:
                 saved_channels = await asyncio.to_thread(
-                    get_saved_drop_channels, interaction.guild_id
+                    get_saved_drop_channels,
+                    interaction.guild_id,
                 )
 
                 channel_mentions = []
@@ -1109,7 +1289,6 @@ class Drop(commands.Cog):
                 )
                 return
 
-            # Check the owner's persistent cooldown.
             remaining = await asyncio.to_thread(
                 get_drop_cooldown,
                 interaction.user.id,
@@ -1133,7 +1312,8 @@ class Drop(commands.Cog):
                 return
 
             selected_vaults = await asyncio.to_thread(
-                get_player_vaults, interaction.user.id
+                get_player_vaults,
+                interaction.user.id,
             )
 
             if not selected_vaults:
@@ -1145,24 +1325,20 @@ class Drop(commands.Cog):
                             "Use `/magic awaken` to begin your Cabinet journey."
                         ),
                         color=CABINET_COLOR,
-                    ),
-                    ephemeral=True,
+                    )
                 )
                 return
 
-            # Check whether the drop owner has an active Moonveil.
             moonveil_ticket_id = await asyncio.to_thread(
                 get_active_moonveil_ticket,
                 interaction.user.id,
             )
 
-            # Load all owned cards before selecting the drop.
             owner_card_ids = await asyncio.to_thread(
                 get_owned_card_ids,
                 interaction.user.id,
             )
 
-            # Moonveil excludes every card already owned by the drop owner.
             excluded_ids = owner_card_ids if moonveil_ticket_id else None
 
             cards = await asyncio.to_thread(
@@ -1178,7 +1354,10 @@ class Drop(commands.Cog):
             )
 
             card_strip = await create_card_strip(cards)
-            file = discord.File(card_strip, filename="cabinet_drop.png")
+            file = discord.File(
+                card_strip,
+                filename="cabinet_drop.png",
+            )
 
             description = (
                 "╭─ ⋆⋅☆⋅⋆ ─╮\n"
@@ -1205,10 +1384,16 @@ class Drop(commands.Cog):
 
             embed.set_image(url="attachment://cabinet_drop.png")
 
-            view = CardDropView(cards, interaction.user.id)
+            view = CardDropView(
+                cards,
+                interaction.user.id,
+                interaction.channel_id,
+            )
 
             message = await interaction.followup.send(
-                content=f"**Oh {interaction.user.mention} is dropping! Attention!**",
+                content=(
+                    f"**Oh {interaction.user.mention} is dropping! Attention!**"
+                ),
                 embed=embed,
                 file=file,
                 view=view,
@@ -1217,7 +1402,6 @@ class Drop(commands.Cog):
 
             view.message = message
 
-            # Consume Moonveil only after the drop message exists.
             if moonveil_ticket_id:
                 try:
                     consumed = await asyncio.to_thread(
@@ -1233,14 +1417,14 @@ class Drop(commands.Cog):
                     consumed = False
 
                 if not consumed:
-                    # Do not leave a free Moonveil drop active.
                     view.stop()
 
                     try:
                         await message.delete()
                     except discord.HTTPException:
                         logger.exception(
-                            "Could not delete a drop after Moonveil consumption failed."
+                            "Could not delete a drop after Moonveil "
+                            "consumption failed."
                         )
 
                     await interaction.followup.send(
@@ -1257,7 +1441,10 @@ class Drop(commands.Cog):
                     return
 
         except RuntimeError as error:
-            logger.warning("Drop could not be created: %s", error)
+            logger.warning(
+                "Drop could not be created: %s",
+                error,
+            )
 
             await interaction.followup.send(
                 embed=discord.Embed(
@@ -1273,7 +1460,9 @@ class Drop(commands.Cog):
             )
 
         except Exception:
-            logger.exception("Unexpected error while creating a Cabinet drop.")
+            logger.exception(
+                "Unexpected error while creating a Cabinet drop."
+            )
 
             await interaction.followup.send(
                 "The Cabinet could not start this drop. Please try again.",
