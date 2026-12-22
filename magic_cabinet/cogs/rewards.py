@@ -1,3 +1,4 @@
+
 """Magic Cabinet reward center."""
 
 import asyncio
@@ -11,7 +12,6 @@ from discord import app_commands
 from discord.ext import commands
 
 from magic_cabinet.database import get_connection
-from magic_cabinet.data.epic import CARDS as EPIC_CARDS
 
 
 EMBED_COLOR = discord.Color.from_str("#4E0017")
@@ -137,15 +137,11 @@ def choose_blind_box_cards(user_id: int):
     Fetch currently uploaded Rare and Epic cards from Turso.
 
     Only regular BB, GG and BG cards are eligible.
-
-    Selection uses random.choices(), allowing duplicate cards.
-    The Blind Box is consumed only after confirming that
-    eligible cards exist.
+    Duplicate cards are allowed.
     """
 
     with get_connection() as connection:
 
-        # Get the latest uploaded card records.
         rows = connection.execute(
             """
             SELECT
@@ -161,9 +157,7 @@ def choose_blind_box_cards(user_id: int):
             (
                 RARE_RARITY,
                 EPIC_RARITY,
-                "BB",
-                "GG",
-                "BG",
+                *BLIND_BOX_VAULTS,
             ),
         ).fetchall()
 
@@ -185,14 +179,11 @@ def choose_blind_box_cards(user_id: int):
                 "cards": [],
             }
 
-        # Five pulls. Repeated cards are allowed.
         selected_cards = random.choices(
             eligible_cards,
             k=5,
         )
 
-        # Consume one Blind Box only after confirming
-        # the card pool is available.
         cursor = connection.execute(
             """
             UPDATE blind_boxes
@@ -296,29 +287,52 @@ def add_glimmers(user_id: int, amount: int):
 # --------------------------------------------------
 
 def choose_new_epic(connection, user_id: int):
-    """Choose an Epic card the player does not already own."""
+    """
+    Select a currently uploaded Epic card from Turso.
+
+    Newly uploaded cards are automatically included.
+    Already-owned cards are excluded.
+    """
 
     rows = connection.execute(
         """
-        SELECT card_id
-        FROM bag
-        WHERE user_id = ?
+        SELECT
+            c.card_id,
+            c.collection_id,
+            c.rarity,
+            c.vault,
+            c.image_url
+        FROM cards AS c
+        WHERE c.rarity = ?
+          AND c.vault IN (?, ?, ?)
+          AND c.image_url IS NOT NULL
+          AND c.image_url != ''
+          AND NOT EXISTS (
+              SELECT 1
+              FROM bag AS b
+              WHERE b.user_id = ?
+                AND b.card_id = c.card_id
+          )
         """,
-        (user_id,),
+        (
+            EPIC_RARITY,
+            *BLIND_BOX_VAULTS,
+            user_id,
+        ),
     ).fetchall()
 
-    owned_ids = {
-        int(row["card_id"])
-        for row in rows
+    if not rows:
+        return None
+
+    row = random.choice(rows)
+
+    return {
+        "id": int(row["card_id"]),
+        "collection_id": row["collection_id"],
+        "rarity": row["rarity"],
+        "vault": row["vault"],
+        "image": row["image_url"],
     }
-
-    available = [
-        card
-        for card in EPIC_CARDS
-        if int(card["id"]) not in owned_ids
-    ]
-
-    return random.choice(available) if available else None
 
 
 # --------------------------------------------------
@@ -474,6 +488,15 @@ async def create_blind_box_display(cards: list[dict]) -> BytesIO:
 # --------------------------------------------------
 
 def claim_rewards(user_id: int):
+    """
+    Claim available weekly rewards.
+
+    Individual challenge rewards can be claimed even when
+    no unowned Epic card is available.
+
+    The grand reward remains pending until an eligible
+    new Epic card becomes available.
+    """
 
     with get_connection() as connection:
 
@@ -490,33 +513,39 @@ def claim_rewards(user_id: int):
         if not pending:
             return None
 
-        task_glimmers = sum(
-            reward["amount"]
+        task_rewards = [
+            reward
             for reward in pending
             if reward["reward_type"] == "task_glimmers"
-        )
+        ]
 
-        has_grand = any(
-            reward["reward_type"] == "weekly_grand"
+        grand_rewards = [
+            reward
             for reward in pending
+            if reward["reward_type"] == "grand_reward"
+        ]
+
+        task_glimmers = sum(
+            int(reward["amount"])
+            for reward in task_rewards
         )
 
-        epic_card = (
-            choose_new_epic(connection, user_id)
-            if has_grand
-            else None
-        )
+        has_grand = bool(grand_rewards)
 
-        total_glimmers = (
-            task_glimmers
-            + (
-                WEEKLY_GRAND_GLIMMERS
-                if has_grand
-                else 0
+        epic_card = None
+
+        if has_grand:
+            epic_card = choose_new_epic(
+                connection,
+                user_id,
             )
-        )
 
-        if total_glimmers:
+        # ------------------------------------------------
+        # INDIVIDUAL CHALLENGE REWARDS
+        # ------------------------------------------------
+
+        if task_glimmers:
+
             connection.execute(
                 """
                 INSERT INTO balances (user_id, glimmers)
@@ -525,10 +554,57 @@ def claim_rewards(user_id: int):
                 DO UPDATE SET
                     glimmers = balances.glimmers + excluded.glimmers
                 """,
-                (user_id, total_glimmers),
+                (
+                    user_id,
+                    task_glimmers,
+                ),
             )
 
-        if epic_card is not None:
+            task_ids = [
+                int(reward["reward_id"])
+                for reward in task_rewards
+            ]
+
+            placeholders = ",".join(
+                "?" for _ in task_ids
+            )
+
+            connection.execute(
+                f"""
+                UPDATE weekly_pending_rewards
+                SET claimed = 1
+                WHERE user_id = ?
+                  AND reward_id IN ({placeholders})
+                  AND claimed = 0
+                """,
+                (
+                    user_id,
+                    *task_ids,
+                ),
+            )
+
+        # ------------------------------------------------
+        # GRAND REWARD
+        # ------------------------------------------------
+
+        grand_claimed = False
+
+        if has_grand and epic_card is not None:
+
+            connection.execute(
+                """
+                INSERT INTO balances (user_id, glimmers)
+                VALUES (?, ?)
+                ON CONFLICT(user_id)
+                DO UPDATE SET
+                    glimmers = balances.glimmers + excluded.glimmers
+                """,
+                (
+                    user_id,
+                    WEEKLY_GRAND_GLIMMERS,
+                ),
+            )
+
             connection.execute(
                 """
                 INSERT INTO bag (user_id, card_id, quantity)
@@ -536,40 +612,69 @@ def claim_rewards(user_id: int):
                 ON CONFLICT(user_id, card_id)
                 DO UPDATE SET quantity = bag.quantity + 1
                 """,
-                (user_id, int(epic_card["id"])),
+                (
+                    user_id,
+                    epic_card["id"],
+                ),
             )
 
-        if has_grand:
             connection.execute(
                 """
                 INSERT INTO blind_boxes (user_id, quantity)
                 VALUES (?, 1)
                 ON CONFLICT(user_id)
-                DO UPDATE SET quantity = blind_boxes.quantity + 1
+                DO UPDATE SET
+                    quantity = blind_boxes.quantity + 1
                 """,
                 (user_id,),
             )
 
-        connection.execute(
-            """
-            UPDATE weekly_pending_rewards
-            SET claimed = 1
-            WHERE user_id = ? AND claimed = 0
-            """,
-            (user_id,),
-        )
+            grand_ids = [
+                int(reward["reward_id"])
+                for reward in grand_rewards
+            ]
 
-    return {
-        "task_glimmers": task_glimmers,
-        "grand_glimmers": (
-            WEEKLY_GRAND_GLIMMERS
-            if has_grand
-            else 0
-        ),
-        "total_glimmers": total_glimmers,
-        "epic": epic_card,
-        "blind_boxes": 1 if has_grand else 0,
-    }
+            placeholders = ",".join(
+                "?" for _ in grand_ids
+            )
+
+            connection.execute(
+                f"""
+                UPDATE weekly_pending_rewards
+                SET claimed = 1
+                WHERE user_id = ?
+                  AND reward_id IN ({placeholders})
+                  AND claimed = 0
+                """,
+                (
+                    user_id,
+                    *grand_ids,
+                ),
+            )
+
+            grand_claimed = True
+
+        return {
+            "task_glimmers": task_glimmers,
+            "grand_glimmers": (
+                WEEKLY_GRAND_GLIMMERS
+                if grand_claimed
+                else 0
+            ),
+            "total_glimmers": (
+                task_glimmers
+                + (
+                    WEEKLY_GRAND_GLIMMERS
+                    if grand_claimed
+                    else 0
+                )
+            ),
+            "epic": epic_card if grand_claimed else None,
+            "blind_boxes": 1 if grand_claimed else 0,
+            "grand_pending_no_epic": (
+                has_grand and not grand_claimed
+            ),
+        }
 
 
 # --------------------------------------------------
@@ -582,13 +687,13 @@ def build_reward_embed(
 ):
 
     task_total = sum(
-        reward["amount"]
+        int(reward["amount"])
         for reward in pending
         if reward["reward_type"] == "task_glimmers"
     )
 
     has_grand = any(
-        reward["reward_type"] == "weekly_grand"
+        reward["reward_type"] == "grand_reward"
         for reward in pending
     )
 
@@ -687,28 +792,35 @@ class RewardsView(discord.ui.View):
                 "",
                 "✦ ───── ⋆⋅☆⋅⋆ ───── ✦",
                 "",
-                "**REWARDS CLAIMED!** ✦",
-                "",
             ]
 
             if result["task_glimmers"]:
-                lines.append(
-                    f"+ **{result['task_glimmers']:,}** {GLIMMER_EMOTE}"
+                lines.extend(
+                    [
+                        "**Challenge Rewards Claimed!**",
+                        f"+ **{result['task_glimmers']:,}** {GLIMMER_EMOTE}",
+                    ]
                 )
 
             if result["grand_glimmers"]:
-                lines.append(
-                    f"+ **{result['grand_glimmers']:,}** {GLIMMER_EMOTE}"
+                lines.extend(
+                    [
+                        "",
+                        "**Grand Reward Claimed!**",
+                        f"+ **{result['grand_glimmers']:,}** {GLIMMER_EMOTE}",
+                        "+ **1 NEW Epic card**",
+                        "+ **1 Blind Box**",
+                    ]
                 )
 
-            if result["epic"]:
-                lines.append(
-                    f"+ **{result['epic']['id']}** `NEW Epic card`"
-                )
-
-            if result["blind_boxes"]:
-                lines.append(
-                    f"+ **1 Blind Box** {MAGIC_EMOTE}"
+            if result["grand_pending_no_epic"]:
+                lines.extend(
+                    [
+                        "",
+                        "**Grand Reward Still Waiting**",
+                        "There are no eligible unowned Epic cards available right now.",
+                        "Your grand reward remains safely pending.",
+                    ]
                 )
 
             lines.extend(
@@ -728,7 +840,10 @@ class RewardsView(discord.ui.View):
                 view=self,
             )
 
-        except Exception:
+        except Exception as error:
+
+            print(f"[REWARDS] Claim error: {error}")
+
             await interaction.followup.send(
                 embed=discord.Embed(
                     description=(
@@ -820,9 +935,11 @@ class BlindBoxView(discord.ui.View):
                 ephemeral=True,
             )
 
-        except Exception:
+        except Exception as error:
 
             self.claimed = False
+
+            print(f"[BLIND BOX] Claim error: {error}")
 
             await interaction.followup.send(
                 embed=discord.Embed(
@@ -888,7 +1005,10 @@ class Rewards(commands.Cog):
                 view=RewardsView(interaction.user.id),
             )
 
-        except Exception:
+        except Exception as error:
+
+            print(f"[REWARDS] Display error: {error}")
+
             await interaction.edit_original_response(
                 content=(
                     "Something went wrong while checking "
@@ -916,8 +1036,6 @@ class Rewards(commands.Cog):
 
         try:
 
-            # Select current uploaded cards and consume
-            # one Blind Box only when eligible cards exist.
             result = await asyncio.to_thread(
                 choose_blind_box_cards,
                 interaction.user.id,
@@ -996,7 +1114,6 @@ class Rewards(commands.Cog):
 
             await asyncio.sleep(5)
 
-            # Generate the five-card reveal.
             image = await create_blind_box_display(cards)
 
             await interaction.edit_original_response(
@@ -1014,7 +1131,9 @@ class Rewards(commands.Cog):
                 view=view,
             )
 
-        except Exception:
+        except Exception as error:
+
+            print(f"[BLIND BOX] Opening error: {error}")
 
             await interaction.edit_original_response(
                 content=(
