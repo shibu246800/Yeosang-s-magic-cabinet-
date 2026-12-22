@@ -18,6 +18,8 @@ from magic_cabinet.data.epic import CARDS as EPIC_CARDS
 from magic_cabinet.data.normal import CARDS as NORMAL_CARDS
 from magic_cabinet.data.rare import CARDS as RARE_CARDS
 
+from magic_cabinet.weekly_tracker import record_weekly_progress
+
 
 EMBED_COLOR = discord.Color.from_str("#4E0017")
 
@@ -344,6 +346,24 @@ def process_daily_rewards(
 
 
 # ============================================================
+# WEEKLY TRACKING
+# ============================================================
+
+def record_daily_weekly_progress(user_id: int):
+    """
+    Record one successful daily claim.
+
+    Failed claims and cooldown attempts never reach this function.
+    """
+
+    record_weekly_progress(
+        user_id,
+        "daily",
+        1,
+    )
+
+
+# ============================================================
 # FORMATTING
 # ============================================================
 
@@ -472,6 +492,23 @@ class Daily(commands.Cog):
                 "The Cabinet couldn't process your daily rewards. Please try again later.",
             )
             return
+
+        # ====================================================
+        # WEEKLY PROGRESS
+        # ====================================================
+
+        try:
+            await asyncio.to_thread(
+                record_daily_weekly_progress,
+                user_id,
+            )
+
+        except Exception as error:
+            # Weekly tracking failure must never undo
+            # an already successful daily reward claim.
+            print(
+                f"[DAILY] Weekly tracking error: {error}"
+            )
 
         # ====================================================
         # REWARD EMBED
