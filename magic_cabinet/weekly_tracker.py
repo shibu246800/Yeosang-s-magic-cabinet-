@@ -1,7 +1,7 @@
 
 """Magic Cabinet weekly challenge tracking and rewards."""
 
-import asyncio
+import json
 from datetime import datetime, timezone
 
 from magic_cabinet.database import get_connection
@@ -132,7 +132,7 @@ def record_weekly_progress(
         - A notification
         - A pending Glimmer reward
 
-    Completing all three challenges creates:
+    Completing all current weekly challenges creates:
         - One grand reward entry
     """
 
@@ -146,11 +146,9 @@ def record_weekly_progress(
     # --------------------------------------------------------
 
     try:
-
         challenge = ensure_weekly_challenge(user_id)
 
     except Exception as error:
-
         print(
             f"[WEEKLY TRACKER] Challenge initialization error: {error}"
         )
@@ -160,23 +158,35 @@ def record_weekly_progress(
         return
 
     # --------------------------------------------------------
-    # VALIDATE TASK
+    # VALIDATE TASK DATA
     # --------------------------------------------------------
 
-    import json
+    try:
+        task_data = challenge["task_data"]
 
-    task_data = challenge["task_data"]
+        if isinstance(task_data, str):
+            task_data = json.loads(task_data)
 
-    if isinstance(task_data, str):
-        task_data = json.loads(task_data)
+        if not isinstance(task_data, dict):
+            return
 
-    if task_id not in task_data:
+        if task_id not in task_data:
+            return
+
+        task = task_data[task_id]
+
+        target = int(task["target"])
+        reward = int(task["reward"])
+
+        if target <= 0:
+            return
+
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+        print(
+            f"[WEEKLY TRACKER] Invalid challenge data for "
+            f"user {user_id}: {error}"
+        )
         return
-
-    task = task_data[task_id]
-
-    target = int(task["target"])
-    reward = int(task["reward"])
 
     # --------------------------------------------------------
     # UPDATE PROGRESS
@@ -218,9 +228,7 @@ def record_weekly_progress(
             target,
         )
 
-        completed = int(
-            new_progress >= target
-        )
+        completed = int(new_progress >= target)
 
         # ----------------------------------------------------
         # SAVE PROGRESS
@@ -259,7 +267,7 @@ def record_weekly_progress(
                 timezone.utc
             ).isoformat()
 
-            # Notification.
+            # Create completion notification.
             connection.execute(
                 """
                 INSERT INTO weekly_notifications (
@@ -277,7 +285,7 @@ def record_weekly_progress(
                 ),
             )
 
-            # Individual challenge reward.
+            # Create individual challenge reward.
             connection.execute(
                 """
                 INSERT INTO weekly_pending_rewards (
@@ -306,84 +314,86 @@ def record_weekly_progress(
         # CHECK GRAND REWARD
         # ----------------------------------------------------
 
+        # Count only tasks belonging to THIS weekly challenge.
+        # Old completed task rows must not unlock a new reward.
+
+        current_task_ids = list(task_data.keys())
+
+        placeholders = ",".join(
+            "?" for _ in current_task_ids
+        )
+
         completed_rows = connection.execute(
-            """
+            f"""
             SELECT COUNT(*) AS total
             FROM weekly_progress
             WHERE user_id = ?
             AND completed = 1
+            AND task_id IN ({placeholders})
             """,
-            (user_id,),
+            (
+                user_id,
+                *current_task_ids,
+            ),
         ).fetchone()
 
         completed_count = int(
             completed_rows["total"]
         )
 
-        if completed_count >= len(task_data):
+        # Check the current weekly challenge's reward flag.
+        challenge_status = connection.execute(
+            """
+            SELECT reward_claimed
+            FROM weekly_challenges
+            WHERE user_id = ?
+            """,
+            (user_id,),
+        ).fetchone()
 
-            # Check whether the grand reward was already created.
-            existing_reward = connection.execute(
+        if (
+            completed_count >= len(current_task_ids)
+            and challenge_status is not None
+            and not challenge_status["reward_claimed"]
+        ):
+
+            now = datetime.now(
+                timezone.utc
+            ).isoformat()
+
+            # Create the grand reward.
+            connection.execute(
                 """
-                SELECT reward_id
-                FROM weekly_pending_rewards
+                INSERT INTO weekly_pending_rewards (
+                    user_id,
+                    reward_type,
+                    amount,
+                    task_id,
+                    claimed,
+                    created_at
+                )
+                VALUES (?, 'grand_reward', 25000, NULL, 0, ?)
+                """,
+                (
+                    user_id,
+                    now,
+                ),
+            )
+
+            # Prevent the same weekly challenge from
+            # generating another grand reward.
+            connection.execute(
+                """
+                UPDATE weekly_challenges
+                SET reward_claimed = 1
                 WHERE user_id = ?
-                AND reward_type = 'grand_reward'
-                LIMIT 1
                 """,
                 (user_id,),
-            ).fetchone()
+            )
 
-            # Also check the weekly challenge flag.
-            challenge_status = connection.execute(
-                """
-                SELECT reward_claimed
-                FROM weekly_challenges
-                WHERE user_id = ?
-                """,
-                (user_id,),
-            ).fetchone()
-
-            if (
-                existing_reward is None
-                and challenge_status is not None
-                and not challenge_status["reward_claimed"]
-            ):
-
-                now = datetime.now(
-                    timezone.utc
-                ).isoformat()
-
-                connection.execute(
-                    """
-                    INSERT INTO weekly_pending_rewards (
-                        user_id,
-                        reward_type,
-                        amount,
-                        task_id,
-                        claimed,
-                        created_at
-                    )
-                    VALUES (?, 'grand_reward', 25000, NULL, 0, ?)
-                    """,
-                    (
-                        user_id,
-                        now,
-                    ),
-                )
-
-                connection.execute(
-                    """
-                    UPDATE weekly_challenges
-                    SET reward_claimed = 1
-                    WHERE user_id = ?
-                    """,
-                    (user_id,),
-                )
-
-                print(
-                    f"[WEEKLY] User {user_id} unlocked the grand reward."
-                )
+            print(
+                f"[WEEKLY] User {user_id} unlocked the grand reward."
+            )
 
 
 # ============================================================
