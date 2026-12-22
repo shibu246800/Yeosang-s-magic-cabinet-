@@ -114,6 +114,10 @@ def get_earn_data(user_id: int):
         ).fetchone()
 
         if row is None:
+            today = datetime.now(
+                timezone.utc
+            ).date().isoformat()
+
             connection.execute(
                 """
                 INSERT INTO earn_data (
@@ -127,16 +131,14 @@ def get_earn_data(user_id: int):
                 (
                     user_id,
                     FIRST_EARNING,
-                    datetime.now(timezone.utc).date().isoformat(),
+                    today,
                 ),
             )
 
             return {
                 "last_earn_at": None,
                 "daily_earnings": FIRST_EARNING,
-                "reset_date": datetime.now(
-                    timezone.utc
-                ).date().isoformat(),
+                "reset_date": today,
             }
 
     return {
@@ -147,7 +149,9 @@ def get_earn_data(user_id: int):
 
 
 def reset_daily_earnings_if_needed(user_id: int):
-    today = datetime.now(timezone.utc).date().isoformat()
+    today = datetime.now(
+        timezone.utc
+    ).date().isoformat()
 
     with get_connection() as connection:
         row = connection.execute(
@@ -169,7 +173,11 @@ def reset_daily_earnings_if_needed(user_id: int):
                 )
                 VALUES (?, ?, ?)
                 """,
-                (user_id, FIRST_EARNING, today),
+                (
+                    user_id,
+                    FIRST_EARNING,
+                    today,
+                ),
             )
 
         elif row["reset_date"] != today:
@@ -180,7 +188,11 @@ def reset_daily_earnings_if_needed(user_id: int):
                     reset_date = ?
                 WHERE user_id = ?
                 """,
-                (FIRST_EARNING, today, user_id),
+                (
+                    FIRST_EARNING,
+                    today,
+                    user_id,
+                ),
             )
 
 
@@ -188,7 +200,9 @@ def process_earn(user_id: int, now: datetime):
     """Process an hourly earning claim."""
 
     if not is_registered(user_id):
-        return {"status": "not_registered"}
+        return {
+            "status": "not_registered"
+        }
 
     reset_daily_earnings_if_needed(user_id)
 
@@ -205,7 +219,9 @@ def process_earn(user_id: int, now: datetime):
                 tzinfo=timezone.utc
             )
 
-        elapsed = (now - last_earn).total_seconds()
+        elapsed = (
+            now - last_earn
+        ).total_seconds()
 
         if elapsed < COOLDOWN_SECONDS:
             remaining = int(
@@ -217,18 +233,40 @@ def process_earn(user_id: int, now: datetime):
                 "remaining": remaining,
             }
 
+    # --------------------------------------------------------
+    # GIVE GLIMMERS
+    # --------------------------------------------------------
+
     new_balance = add_glimmers(
         user_id,
         earning_amount,
     )
 
-    record_weekly_progress(
-        user_id,
-        "glimmers_earned",
-        earning_amount,
-    )
+    # --------------------------------------------------------
+    # WEEKLY CHALLENGE TRACKING
+    # --------------------------------------------------------
 
-    next_amount = earning_amount + EARNING_INCREASE
+    try:
+        record_weekly_progress(
+            user_id,
+            "earn",
+            1,
+        )
+
+    except Exception as error:
+        # A weekly tracking failure must not cancel
+        # an already successful earning claim.
+        print(
+            f"[EARN WEEKLY TRACKER ERROR] {error}"
+        )
+
+    # --------------------------------------------------------
+    # UPDATE EARNING DATA
+    # --------------------------------------------------------
+
+    next_amount = (
+        earning_amount + EARNING_INCREASE
+    )
 
     with get_connection() as connection:
         connection.execute(
@@ -251,6 +289,10 @@ def process_earn(user_id: int, now: datetime):
         "new_balance": new_balance,
     }
 
+
+# ============================================================
+# EARN COG
+# ============================================================
 
 class Earn(commands.Cog):
     """Magic Cabinet earning commands."""
@@ -282,6 +324,10 @@ class Earn(commands.Cog):
                     now,
                 )
 
+            # ------------------------------------------------
+            # NOT REGISTERED
+            # ------------------------------------------------
+
             if result["status"] == "not_registered":
                 embed = discord.Embed(
                     description=(
@@ -296,6 +342,10 @@ class Earn(commands.Cog):
                     embed=embed,
                 )
                 return
+
+            # ------------------------------------------------
+            # COOLDOWN
+            # ------------------------------------------------
 
             if result["status"] == "cooldown":
                 remaining = result["remaining"]
@@ -329,6 +379,10 @@ class Earn(commands.Cog):
                     embed=embed,
                 )
                 return
+
+            # ------------------------------------------------
+            # SUCCESS
+            # ------------------------------------------------
 
             earning_amount = result["earning_amount"]
             new_balance = result["new_balance"]
@@ -372,6 +426,13 @@ class Earn(commands.Cog):
                 )
 
 
+# ============================================================
+# SETUP
+# ============================================================
+
 async def setup(bot: commands.Bot):
-    await asyncio.to_thread(initialize_earn_database)
+    await asyncio.to_thread(
+        initialize_earn_database
+    )
+
     await bot.add_cog(Earn(bot))
