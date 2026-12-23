@@ -1038,7 +1038,10 @@ class Gambler(commands.Cog):
         state = await asyncio.to_thread(_get_state, guild.id)
         if int(state.get("event_until") or 0) > _now():
             return
-        if random.random() > 0.005:
+        # Roll every minute so opportunities are spread throughout the day.
+        # 0.0005 per minute keeps roughly the same overall rate as
+        # 0.005 every 10 minutes, without favouring any timezone.
+        if random.random() > 0.0005:
             return
         kind = random.choice([
             "collector_obsession", "golden_hour", "lucky_counters", "favourite_collection"
@@ -1092,7 +1095,7 @@ class Gambler(commands.Cog):
         _apply_sticker(embed, "special", mood)
         await channel.send(embed=embed)
 
-    @tasks.loop(seconds=600)
+    @tasks.loop(seconds=60)
     async def gambler_voice(self):
         """Rarely announce a business event; never send routine idle chatter."""
         await self.bot.wait_until_ready()
