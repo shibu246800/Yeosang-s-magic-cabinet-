@@ -1,665 +1,541 @@
 
-"""Magic Cabinet daily rewards."""
+"""Turso database connections for Magic Cabinet."""
 
-import asyncio
-import random
-from datetime import datetime, timedelta, timezone
+import os
+from contextlib import contextmanager
 
-import discord
-from discord import app_commands
-from discord.ext import commands
-
-from magic_cabinet.database import (
-    get_connection,
-    initialize_database,
-)
-
-from magic_cabinet.weekly_tracker import record_weekly_progress
+import turso_serverless
 
 
-EMBED_COLOR = discord.Color.from_str("#4E0017")
+def _connect():
+    database_url = os.getenv("TURSO_DATABASE_URL")
+    auth_token = os.getenv("TURSO_AUTH_TOKEN")
 
-GLIMMER_EMOTE = "<:glimmer:1554842064464773172>"
-BOOSTER_EMOTE = "<a:heartpotion:1556018680972714095>"
-
-DAILY_GLIMMERS = 1000
-DAILY_COOLDOWN = 24 * 60 * 60
-
-HEADER_URL = (
-    "https://raw.githubusercontent.com/shibu246800/"
-    "Yeosang-s-magic-cabinet-/refs/heads/main/"
-    "magic_cabinet/cogs/profile/"
-    "file_0000000081048211a9cc097ee42be5d3.png"
-)
-
-DIVIDER_URL = (
-    "https://raw.githubusercontent.com/shibu246800/"
-    "Yeosang-s-magic-cabinet-/refs/heads/main/"
-    "magic_cabinet/cogs/profile/"
-    "Untitled4_20261219174501.png"
-)
-
-
-# ============================================================
-# BOOSTERS
-# ============================================================
-
-BOOSTERS = [
-    {
-        "id": "sunflare",
-        "name": "Sunflare",
-        "description": "Successful Gambling gives 2× Glimmers.",
-    },
-    {
-        "id": "moonveil",
-        "name": "Moonveil",
-        "description": "Next drops cannot give cards you already own.",
-    },
-    {
-        "id": "starbox",
-        "name": "Starbox",
-        "description": (
-            "Choose a Card ID and receive 4 copies "
-            "for 1,000 Glimmers."
-        ),
-    },
-    {
-        "id": "glimmerfall",
-        "name": "Glimmerfall",
-        "description": (
-            "Successful card claims give 2× normal "
-            "/drop Glimmer rewards."
-        ),
-    },
-    {
-        "id": "dreamstep",
-        "name": "Dreamstep",
-        "description": "Your next successful drop gives 1 extra card.",
-    },
-]
-
-
-# ============================================================
-# DATABASE INITIALIZATION
-# ============================================================
-
-def initialize_daily_database():
-    """Initialize daily rewards using the shared database."""
-
-    initialize_database()
-
-    with get_connection() as connection:
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS daily_data (
-                user_id INTEGER PRIMARY KEY,
-                last_claim_at TEXT
-            )
-            """
+    if not database_url or not auth_token:
+        raise RuntimeError(
+            "TURSO_DATABASE_URL and TURSO_AUTH_TOKEN must be configured."
         )
 
+    return turso_serverless.connect(
+        database_url,
+        auth_token=auth_token,
+    )
 
-# ============================================================
-# DATABASE HELPERS
-# ============================================================
 
-def is_registered(user_id: int) -> bool:
-    """Check whether the player has awakened their Cabinet."""
+class DatabaseRow:
+    """Supports both row['column'] and row[0] access."""
+
+    def __init__(self, values, description):
+        self._values = tuple(values)
+        self._columns = [
+            column[0] for column in (description or [])
+        ]
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            return self._values[self._columns.index(key)]
+        return self._values[key]
+
+    def __iter__(self):
+        return iter(self._values)
+
+    def __len__(self):
+        return len(self._values)
+
+    def keys(self):
+        return self._columns
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except (KeyError, ValueError, IndexError):
+            return default
+
+
+class DatabaseCursor:
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    @property
+    def description(self):
+        return self._cursor.description
+
+    @property
+    def rowcount(self):
+        return self._cursor.rowcount
+
+    @property
+    def lastrowid(self):
+        return getattr(self._cursor, "lastrowid", None)
+
+    def _convert(self, row):
+        if row is None:
+            return None
+
+        if isinstance(row, dict):
+            return DatabaseRow(
+                [row.get(column[0]) for column in self.description],
+                self.description,
+            )
+
+        return DatabaseRow(row, self.description)
+
+    def fetchone(self):
+        return self._convert(self._cursor.fetchone())
+
+    def fetchall(self):
+        return [
+            self._convert(row)
+            for row in self._cursor.fetchall()
+        ]
+
+    def fetchmany(self, size=None):
+        if size is None:
+            rows = self._cursor.fetchmany()
+        else:
+            rows = self._cursor.fetchmany(size)
+
+        return [self._convert(row) for row in rows]
+
+
+class DatabaseConnection:
+    def __init__(self, connection):
+        self._connection = connection
+
+    def execute(self, sql, parameters=()):
+        return DatabaseCursor(
+            self._connection.execute(sql, parameters)
+        )
+
+    def executemany(self, sql, parameters):
+        return DatabaseCursor(
+            self._connection.executemany(sql, parameters)
+        )
+
+    def cursor(self):
+        return DatabaseCursor(self._connection.cursor())
+
+    def commit(self):
+        self._connection.commit()
+
+    def rollback(self):
+        self._connection.rollback()
+
+    def close(self):
+        self._connection.close()
+
+
+@contextmanager
+def get_connection():
+    """Open a Turso connection and safely commit or roll back."""
+
+    raw_connection = _connect()
+    connection = DatabaseConnection(raw_connection)
+
+    try:
+        yield connection
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def initialize_database():
+    """Create all Magic Cabinet tables without deleting existing data."""
+
+    statements = [
+
+        # EXISTING TABLES
+
+        """
+        CREATE TABLE IF NOT EXISTS drop_channels (
+            guild_id INTEGER PRIMARY KEY,
+            channel1_id INTEGER NOT NULL,
+            channel2_id INTEGER,
+            channel3_id INTEGER,
+            channel4_id INTEGER,
+            channel5_id INTEGER
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS players (
+            user_id INTEGER PRIMARY KEY,
+            created_at TEXT NOT NULL,
+            vault TEXT
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS player_vaults (
+            user_id INTEGER NOT NULL,
+            vault TEXT NOT NULL,
+            PRIMARY KEY (user_id, vault)
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS balances (
+            user_id INTEGER PRIMARY KEY,
+            glimmers INTEGER NOT NULL DEFAULT 0
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS bag (
+            user_id INTEGER NOT NULL,
+            card_id INTEGER NOT NULL,
+            quantity INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (user_id, card_id)
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS daily_data (
+            user_id INTEGER PRIMARY KEY,
+            last_claim_at TEXT
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS booster_tickets (
+            ticket_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            booster_id TEXT NOT NULL,
+            received_at TEXT NOT NULL,
+            activated_at TEXT,
+            expires_at TEXT,
+            uses_remaining INTEGER,
+            source TEXT NOT NULL DEFAULT 'daily'
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS player_badges (
+            user_id INTEGER NOT NULL,
+            badge_id TEXT NOT NULL,
+            badge_name TEXT NOT NULL,
+            badge_emote TEXT,
+            PRIMARY KEY (user_id, badge_id)
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS player_achievements (
+            user_id INTEGER NOT NULL,
+            achievement_id TEXT NOT NULL,
+            achievement_name TEXT NOT NULL,
+            global_rank INTEGER NOT NULL,
+            PRIMARY KEY (user_id, achievement_id)
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS player_card_inventory (
+            user_id INTEGER NOT NULL,
+            card_id INTEGER NOT NULL,
+            quantity INTEGER NOT NULL DEFAULT 1 CHECK (quantity >= 1),
+            PRIMARY KEY (user_id, card_id)
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS weekly_challenges (
+            user_id INTEGER PRIMARY KEY,
+            week_started TEXT NOT NULL,
+            task_data TEXT NOT NULL,
+            guaranteed_claimed INTEGER NOT NULL DEFAULT 0,
+            reward_claimed INTEGER NOT NULL DEFAULT 0
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS weekly_progress (
+            user_id INTEGER NOT NULL,
+            task_id TEXT NOT NULL,
+            progress INTEGER NOT NULL DEFAULT 0,
+            completed INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (user_id, task_id)
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS weekly_notifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            task_id TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            sent INTEGER NOT NULL DEFAULT 0
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS weekly_delivery (
+            user_id INTEGER PRIMARY KEY,
+            guild_id INTEGER NOT NULL,
+            channel_id INTEGER NOT NULL
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS weekly_pending_rewards (
+            reward_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            reward_type TEXT NOT NULL,
+            amount INTEGER NOT NULL DEFAULT 0,
+            task_id TEXT,
+            claimed INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS earn_data (
+            user_id INTEGER PRIMARY KEY,
+            last_claim_at TEXT,
+            last_earn_at TEXT,
+            daily_earnings INTEGER NOT NULL DEFAULT 100,
+            reset_date TEXT
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS blind_boxes (
+            user_id INTEGER PRIMARY KEY,
+            quantity INTEGER NOT NULL DEFAULT 0
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS collection_rewards (
+            user_id INTEGER NOT NULL,
+            collection_id TEXT NOT NULL,
+            claimed INTEGER NOT NULL DEFAULT 0,
+            claimed_at TEXT,
+            PRIMARY KEY (user_id, collection_id)
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS player_legendary (
+            user_id INTEGER NOT NULL,
+            collection_id TEXT NOT NULL,
+            legendary_id TEXT NOT NULL,
+            claimed_at TEXT,
+            PRIMARY KEY (user_id, collection_id)
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS booster_activation_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            ticket_id INTEGER,
+            activated_at TEXT
+        )
+        """,
+
+        # COLLECTIONS
+
+        """
+        CREATE TABLE IF NOT EXISTS collections (
+            collection_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            vault TEXT NOT NULL
+                CHECK (vault IN ('BB', 'GG', 'BG', 'EVENT')),
+            series TEXT NOT NULL,
+            cover_url TEXT NOT NULL,
+            event_details TEXT,
+            created_at TEXT NOT NULL
+        )
+        """,
+
+        # REGULAR CARDS
+
+        """
+        CREATE TABLE IF NOT EXISTS cards (
+            card_id INTEGER PRIMARY KEY,
+            collection_id TEXT NOT NULL,
+            rarity TEXT NOT NULL
+                CHECK (rarity IN ('★', '★★', '★★★', '★★★★')),
+            vault TEXT NOT NULL
+                CHECK (vault IN ('BB', 'GG', 'BG', 'EVENT')),
+            image_url TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """,
+
+        # EVENT SYSTEM
+
+        """
+        CREATE TABLE IF NOT EXISTS events (
+            event_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+
+            status TEXT NOT NULL DEFAULT 'draft'
+                CHECK (
+                    status IN (
+                        'draft',
+                        'approved',
+                        'scheduled',
+                        'active',
+                        'expired',
+                        'disabled'
+                    )
+                ),
+
+            activation_mode TEXT NOT NULL DEFAULT 'scheduled'
+                CHECK (
+                    activation_mode IN ('scheduled', 'manual')
+                ),
+
+            start_at TEXT,
+            duration_seconds INTEGER,
+
+            approved INTEGER NOT NULL DEFAULT 0
+                CHECK (approved IN (0, 1)),
+
+            manual_disabled INTEGER NOT NULL DEFAULT 0
+                CHECK (manual_disabled IN (0, 1)),
+
+            manually_activated INTEGER NOT NULL DEFAULT 0
+                CHECK (manually_activated IN (0, 1)),
+
+            approved_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """,
+
+        # EVENT COLLECTION ASSOCIATIONS
+
+        """
+        CREATE TABLE IF NOT EXISTS event_collections (
+            event_id TEXT NOT NULL,
+            collection_id TEXT NOT NULL,
+
+            PRIMARY KEY (event_id, collection_id)
+        )
+        """,
+
+        # INDIVIDUAL COLLECTION EVENT RATES
+
+        """
+        CREATE TABLE IF NOT EXISTS event_collection_rates (
+            event_id TEXT NOT NULL,
+            collection_id TEXT NOT NULL,
+
+            drop_rate REAL NOT NULL DEFAULT 0
+                CHECK (drop_rate >= 0 AND drop_rate <= 5),
+
+            PRIMARY KEY (event_id, collection_id)
+        )
+        """,
+    ]
 
     with get_connection() as connection:
-        tables = {
+
+        for statement in statements:
+            connection.execute(statement)
+
+        # CARD INDEXES
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_cards_collection
+            ON cards(collection_id)
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_cards_vault_rarity
+            ON cards(vault, rarity)
+        """)
+
+        # EVENT INDEXES
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_events_status
+            ON events(status)
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_events_schedule
+            ON events(start_at)
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_event_collections_collection
+            ON event_collections(collection_id)
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_event_rates_collection
+            ON event_collection_rates(collection_id)
+        """)
+
+        # BOOSTER MIGRATION
+
+        booster_columns = {
             row["name"]
             for row in connection.execute(
-                """
-                SELECT name
-                FROM sqlite_master
-                WHERE type = 'table'
-                """
+                "PRAGMA table_info(booster_tickets)"
             ).fetchall()
         }
 
-        for table_name in ("players", "player_vaults"):
+        if "uses_remaining" not in booster_columns:
+            connection.execute("""
+                ALTER TABLE booster_tickets
+                ADD COLUMN uses_remaining INTEGER
+            """)
 
-            if table_name not in tables:
-                continue
+        if "source" not in booster_columns:
+            connection.execute("""
+                ALTER TABLE booster_tickets
+                ADD COLUMN source TEXT NOT NULL DEFAULT 'daily'
+            """)
 
-            columns = {
-                row["name"]
-                for row in connection.execute(
-                    f"PRAGMA table_info({table_name})"
-                ).fetchall()
-            }
+        # EARN DATA MIGRATION
 
-            if "user_id" not in columns:
-                continue
+        earn_columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(earn_data)"
+            ).fetchall()
+        }
 
-            row = connection.execute(
-                f"""
-                SELECT user_id
-                FROM {table_name}
-                WHERE user_id = ?
-                LIMIT 1
-                """,
-                (user_id,),
-            ).fetchone()
+        earn_migrations = {
+            "last_claim_at": "TEXT",
+            "last_earn_at": "TEXT",
+            "daily_earnings": "INTEGER NOT NULL DEFAULT 100",
+            "reset_date": "TEXT",
+        }
 
-            if row is not None:
-                return True
+        for column, definition in earn_migrations.items():
 
-    return False
+            if column not in earn_columns:
+                connection.execute(
+                    f"""
+                    ALTER TABLE earn_data
+                    ADD COLUMN {column} {definition}
+                    """
+                )
 
-
-def get_daily_claim(user_id: int):
-    with get_connection() as connection:
-        row = connection.execute(
-            """
-            SELECT last_claim_at
-            FROM daily_data
-            WHERE user_id = ?
-            """,
-            (user_id,),
-        ).fetchone()
-
-    return None if row is None else row["last_claim_at"]
-
-
-def get_glimmers(user_id: int) -> int:
-    with get_connection() as connection:
-        row = connection.execute(
-            """
-            SELECT glimmers
-            FROM balances
-            WHERE user_id = ?
-            """,
-            (user_id,),
-        ).fetchone()
-
-    return 0 if row is None else row["glimmers"]
-
-
-def add_glimmers(user_id: int, amount: int):
-    with get_connection() as connection:
-        connection.execute(
-            """
-            INSERT INTO balances (
-                user_id,
-                glimmers
-            )
-            VALUES (?, ?)
-            ON CONFLICT(user_id)
-            DO UPDATE SET
-                glimmers = balances.glimmers + excluded.glimmers
-            """,
-            (user_id, amount),
-        )
-
-
-def get_card_quantity(user_id: int, card_id):
-    with get_connection() as connection:
-        row = connection.execute(
-            """
-            SELECT quantity
-            FROM bag
-            WHERE user_id = ?
-            AND card_id = ?
-            """,
-            (user_id, card_id),
-        ).fetchone()
-
-    return 0 if row is None else row["quantity"]
-
-
-def add_card_to_bag(
-    user_id: int,
-    card_id,
-) -> tuple[int, bool]:
-    with get_connection() as connection:
-
-        existing = connection.execute(
-            """
-            SELECT quantity
-            FROM bag
-            WHERE user_id = ?
-            AND card_id = ?
-            """,
-            (user_id, card_id),
-        ).fetchone()
+                print(
+                    f"[TURSO] Added earn_data column: {column}"
+                )
 
         connection.execute(
             """
-            INSERT INTO bag (
-                user_id,
-                card_id,
-                quantity
-            )
-            VALUES (?, ?, 1)
-            ON CONFLICT(user_id, card_id)
-            DO UPDATE SET
-                quantity = bag.quantity + 1
-            """,
-            (user_id, card_id),
-        )
-
-        row = connection.execute(
+            UPDATE earn_data
+            SET last_earn_at = last_claim_at
+            WHERE last_earn_at IS NULL
+              AND last_claim_at IS NOT NULL
             """
-            SELECT quantity
-            FROM bag
-            WHERE user_id = ?
-            AND card_id = ?
-            """,
-            (user_id, card_id),
-        ).fetchone()
-
-    return row["quantity"], existing is None
-
-
-# ============================================================
-# LIVE DAILY CARD SELECTION
-# ============================================================
-
-def choose_daily_card() -> dict:
-    """
-    Select a random eligible card directly from Turso.
-
-    Eligible:
-        ★ Normal
-        ★★ Rare
-        ★★★ Epic
-
-    Eligible vaults:
-        BB
-        GG
-        BG
-
-    Excluded:
-        ★★★★ Legendary
-        EVENT vault
-    """
-
-    with get_connection() as connection:
-        rows = connection.execute(
-            """
-            SELECT
-                card_id,
-                collection_id,
-                rarity,
-                image_url
-            FROM cards
-            WHERE rarity IN ('★', '★★', '★★★')
-              AND vault IN ('BB', 'GG', 'BG')
-            """
-        ).fetchall()
-
-    if not rows:
-        raise RuntimeError(
-            "No eligible daily cards found in the database."
         )
 
-    card = random.choice(rows)
-
-    return {
-        "id": card["card_id"],
-        "collection_id": card["collection_id"],
-        "stars": card["rarity"],
-        "image": card["image_url"],
-    }
-
-
-def choose_booster() -> dict:
-    return random.choice(BOOSTERS)
-
-
-def save_daily_claim(
-    user_id: int,
-    claim_time: datetime,
-):
-    with get_connection() as connection:
-        connection.execute(
-            """
-            INSERT INTO daily_data (
-                user_id,
-                last_claim_at
-            )
-            VALUES (?, ?)
-            ON CONFLICT(user_id)
-            DO UPDATE SET
-                last_claim_at = excluded.last_claim_at
-            """,
-            (
-                user_id,
-                claim_time.isoformat(),
-            ),
-        )
-
-
-def save_booster_ticket(
-    user_id: int,
-    booster_id: str,
-    received_at: datetime,
-):
-    """Save a daily ticket with its 24-hour expiry reference."""
-
-    with get_connection() as connection:
-        connection.execute(
-            """
-            INSERT INTO booster_tickets (
-                user_id,
-                booster_id,
-                received_at,
-                source
-            )
-            VALUES (?, ?, ?, 'daily')
-            """,
-            (
-                user_id,
-                booster_id,
-                received_at.isoformat(),
-            ),
-        )
-
-
-def process_daily_rewards(
-    user_id: int,
-    card_id,
-    booster_id: str,
-    claim_time: datetime,
-):
-    """Process the existing daily rewards."""
-
-    new_quantity, was_new = add_card_to_bag(
-        user_id,
-        card_id,
-    )
-
-    add_glimmers(
-        user_id,
-        DAILY_GLIMMERS,
-    )
-
-    save_booster_ticket(
-        user_id,
-        booster_id,
-        claim_time,
-    )
-
-    save_daily_claim(
-        user_id,
-        claim_time,
-    )
-
-    return new_quantity, was_new
-
-
-# ============================================================
-# WEEKLY TRACKING
-# ============================================================
-
-def record_daily_weekly_progress(user_id: int):
-    """Record one successful daily claim."""
-
-    record_weekly_progress(
-        user_id,
-        "daily",
-        1,
-    )
-
-
-# ============================================================
-# FORMATTING
-# ============================================================
-
-def format_remaining(seconds: int) -> str:
-    hours = seconds // 3600
-    minutes = (seconds % 3600) // 60
-
-    if hours > 0:
-        return f"{hours}h {minutes}m"
-
-    return f"{minutes}m"
-
-
-# ============================================================
-# DAILY COMMAND
-# ============================================================
-
-class Daily(commands.Cog):
-
-    def __init__(self, bot: commands.Bot):
-        self.bot = bot
-
-    @app_commands.command(
-        name="daily",
-        description="Claim your daily Magic Cabinet rewards.",
-    )
-    async def daily(
-        self,
-        interaction: discord.Interaction,
-    ):
-
-        user_id = interaction.user.id
-
-        await interaction.response.defer(thinking=True)
-
-        try:
-            registered = await asyncio.to_thread(
-                is_registered,
-                user_id,
-            )
-
-            if not registered:
-                await interaction.delete_original_response()
-
-                embed = discord.Embed(
-                    description=(
-                        "✦ ────── ⋆⋅☆⋅⋆ ────── ✦\n\n"
-                        "You haven't awakened your Cabinet yet.\n\n"
-                        "✦ Use `/magic awaken` to begin.\n\n"
-                        "✦ ────── ⋆⋅☆⋅⋆ ────── ✦"
-                    ),
-                    color=EMBED_COLOR,
-                )
-
-                await interaction.followup.send(
-                    embed=embed,
-                )
-                return
-
-            now = datetime.now(timezone.utc)
-
-            last_claim_at = await asyncio.to_thread(
-                get_daily_claim,
-                user_id,
-            )
-
-            if last_claim_at:
-
-                last_claim = datetime.fromisoformat(
-                    last_claim_at
-                )
-
-                if last_claim.tzinfo is None:
-                    last_claim = last_claim.replace(
-                        tzinfo=timezone.utc
-                    )
-
-                next_claim = last_claim + timedelta(
-                    seconds=DAILY_COOLDOWN
-                )
-
-                remaining_seconds = int(
-                    (next_claim - now).total_seconds()
-                )
-
-                if remaining_seconds > 0:
-
-                    remaining = format_remaining(
-                        remaining_seconds
-                    )
-
-                    await interaction.delete_original_response()
-
-                    embed = discord.Embed(
-                        description=(
-                            "✦ ────── ⋆⋅☆⋅⋆ ────── ✦\n\n"
-                            "The Cabinet has already left "
-                            "today's gifts.\n\n"
-                            "Come back when the next day opens.\n\n"
-                            f"✦ ── **{remaining}** remaining ── ✦\n\n"
-                            "✦ ────── ⋆⋅☆⋅⋆ ────── ✦"
-                        ),
-                        color=EMBED_COLOR,
-                    )
-
-                    await interaction.followup.send(
-                        embed=embed,
-                    )
-                    return
-
-            # Fetch a random eligible card from live Turso data.
-            card = await asyncio.to_thread(
-                choose_daily_card
-            )
-
-            booster = choose_booster()
-
-            # Process the rewards.
-            new_quantity, was_new = await asyncio.to_thread(
-                process_daily_rewards,
-                user_id,
-                card["id"],
-                booster["id"],
-                now,
-            )
-
-        except Exception as error:
-
-            print(f"[DAILY] Error: {error}")
-
-            try:
-                await interaction.delete_original_response()
-            except discord.HTTPException:
-                pass
-
-            await interaction.followup.send(
-                "The Cabinet couldn't process your daily rewards. "
-                "Please try again later.",
-            )
-
-            return
-
-        # ====================================================
-        # WEEKLY PROGRESS
-        # ====================================================
-
-        try:
-            await asyncio.to_thread(
-                record_daily_weekly_progress,
-                user_id,
-            )
-
-        except Exception as error:
-
-            print(
-                f"[DAILY] Weekly tracking error: {error}"
-            )
-
-        # ====================================================
-        # REWARD EMBED
-        # ====================================================
-
-        if was_new:
-
-            card_status = (
-                "✦ **New card added to your Bag!**"
-            )
-
-        else:
-
-            card_status = (
-                f"✦ **Duplicate!** You now have "
-                f"**{new_quantity}** copies."
-            )
-
-        collection = card.get(
-            "collection_id",
-            "Unknown",
-        )
-
-        rarity = card.get(
-            "stars",
-            "★",
-        )
-
-        reward_embed = discord.Embed(
-            description=(
-                "✦ ────── ⋆⋅☆⋅⋆ ────── ✦\n\n"
-
-                "🎴 **Daily Card**\n\n"
-
-                f"{rarity}  •  `{collection}`\n"
-                f"✦ Card ID: `{card['id']}` ✦\n\n"
-
-                f"{card_status}\n\n"
-
-                "╰─ ⋆⋅☆⋅⋆ ─╯\n\n"
-
-                f"{BOOSTER_EMOTE} **Booster Ticket**\n"
-                f"✦ **{booster['name']}**\n"
-                f"-# {booster['description']}\n"
-                "-# ✧ Ticket received. It is not active yet.\n"
-                "-# ✦ Use `/activate boost` to activate it.\n"
-                "-# ✦ This daily ticket expires 24 hours after claiming `/daily`.\n\n"
-
-                "╰─ ⋆⋅☆⋅☆⋅⋆ ─╯\n\n"
-
-                f"{GLIMMER_EMOTE} **Glimmers**\n"
-                f"✦ +**{DAILY_GLIMMERS:,}** {GLIMMER_EMOTE}\n\n"
-
-                "✦ ────── ⋆⋅☆⋅⋆ ────── ✦\n"
-                "-# ✧ Return after **24 hours** for your next gift."
-            ),
-            color=EMBED_COLOR,
-        )
-
-        reward_embed.set_image(
-            url=card["image"]
-        )
-
-        header_embed = discord.Embed(
-            color=EMBED_COLOR
-        )
-
-        header_embed.set_image(
-            url=HEADER_URL
-        )
-
-        divider_embed = discord.Embed(
-            color=EMBED_COLOR
-        )
-
-        divider_embed.set_image(
-            url=DIVIDER_URL
-        )
-
-        await interaction.edit_original_response(
-            embeds=[
-                header_embed,
-                reward_embed,
-                divider_embed,
-            ]
-        )
-
-
-# ============================================================
-# SETUP
-# ============================================================
-
-async def setup(bot: commands.Bot):
-
-    await asyncio.to_thread(
-        initialize_daily_database
-    )
-
-    await bot.add_cog(
-        Daily(bot)
-    )
+    print("[TURSO] Database tables initialized.")
+    print("[TURSO] Collection storage initialized.")
+    print("[TURSO] Card storage initialized.")
+    print("[TURSO] Earn database migration checked.")
+    print("[TURSO] Event storage initialized.")
