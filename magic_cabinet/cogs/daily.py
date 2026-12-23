@@ -14,10 +14,6 @@ from magic_cabinet.database import (
     initialize_database,
 )
 
-from magic_cabinet.data.epic import CARDS as EPIC_CARDS
-from magic_cabinet.data.normal import CARDS as NORMAL_CARDS
-from magic_cabinet.data.rare import CARDS as RARE_CARDS
-
 from magic_cabinet.weekly_tracker import record_weekly_progress
 
 
@@ -42,6 +38,11 @@ DIVIDER_URL = (
     "magic_cabinet/cogs/profile/"
     "Untitled4_20261219174501.png"
 )
+
+
+# ============================================================
+# BOOSTERS
+# ============================================================
 
 BOOSTERS = [
     {
@@ -103,7 +104,7 @@ def initialize_daily_database():
 # ============================================================
 
 def is_registered(user_id: int) -> bool:
-    """Check the available player registration tables."""
+    """Check whether the player has awakened their Cabinet."""
 
     with get_connection() as connection:
         tables = {
@@ -118,6 +119,7 @@ def is_registered(user_id: int) -> bool:
         }
 
         for table_name in ("players", "player_vaults"):
+
             if table_name not in tables:
                 continue
 
@@ -212,6 +214,7 @@ def add_card_to_bag(
     card_id,
 ) -> tuple[int, bool]:
     with get_connection() as connection:
+
         existing = connection.execute(
             """
             SELECT quantity
@@ -250,13 +253,56 @@ def add_card_to_bag(
     return row["quantity"], existing is None
 
 
+# ============================================================
+# LIVE DAILY CARD SELECTION
+# ============================================================
+
 def choose_daily_card() -> dict:
-    card_pool = NORMAL_CARDS + RARE_CARDS + EPIC_CARDS
+    """
+    Select a random eligible card directly from Turso.
 
-    if not card_pool:
-        raise RuntimeError("The daily card pool is empty.")
+    Eligible:
+        ★ Normal
+        ★★ Rare
+        ★★★ Epic
 
-    return random.choice(card_pool)
+    Eligible vaults:
+        BB
+        GG
+        BG
+
+    Excluded:
+        ★★★★ Legendary
+        EVENT vault
+    """
+
+    with get_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT
+                card_id,
+                collection_id,
+                rarity,
+                image_url
+            FROM cards
+            WHERE rarity IN ('★', '★★', '★★★')
+              AND vault IN ('BB', 'GG', 'BG')
+            """
+        ).fetchall()
+
+    if not rows:
+        raise RuntimeError(
+            "No eligible daily cards found in the database."
+        )
+
+    card = random.choice(rows)
+
+    return {
+        "id": card["card_id"],
+        "collection_id": card["collection_id"],
+        "stars": card["rarity"],
+        "image": card["image_url"],
+    }
 
 
 def choose_booster() -> dict:
@@ -318,7 +364,7 @@ def process_daily_rewards(
     booster_id: str,
     claim_time: datetime,
 ):
-    """Process the existing daily rewards outside Discord's event loop."""
+    """Process the existing daily rewards."""
 
     new_quantity, was_new = add_card_to_bag(
         user_id,
@@ -330,7 +376,6 @@ def process_daily_rewards(
         DAILY_GLIMMERS,
     )
 
-    # The ticket's 24-hour lifetime starts at this claim time.
     save_booster_ticket(
         user_id,
         booster_id,
@@ -350,11 +395,7 @@ def process_daily_rewards(
 # ============================================================
 
 def record_daily_weekly_progress(user_id: int):
-    """
-    Record one successful daily claim.
-
-    Failed claims and cooldown attempts never reach this function.
-    """
+    """Record one successful daily claim."""
 
     record_weekly_progress(
         user_id,
@@ -394,6 +435,7 @@ class Daily(commands.Cog):
         self,
         interaction: discord.Interaction,
     ):
+
         user_id = interaction.user.id
 
         await interaction.response.defer(thinking=True)
@@ -430,7 +472,10 @@ class Daily(commands.Cog):
             )
 
             if last_claim_at:
-                last_claim = datetime.fromisoformat(last_claim_at)
+
+                last_claim = datetime.fromisoformat(
+                    last_claim_at
+                )
 
                 if last_claim.tzinfo is None:
                     last_claim = last_claim.replace(
@@ -446,6 +491,7 @@ class Daily(commands.Cog):
                 )
 
                 if remaining_seconds > 0:
+
                     remaining = format_remaining(
                         remaining_seconds
                     )
@@ -469,9 +515,14 @@ class Daily(commands.Cog):
                     )
                     return
 
-            card = choose_daily_card()
+            # Fetch a random eligible card from live Turso data.
+            card = await asyncio.to_thread(
+                choose_daily_card
+            )
+
             booster = choose_booster()
 
+            # Process the rewards.
             new_quantity, was_new = await asyncio.to_thread(
                 process_daily_rewards,
                 user_id,
@@ -481,6 +532,7 @@ class Daily(commands.Cog):
             )
 
         except Exception as error:
+
             print(f"[DAILY] Error: {error}")
 
             try:
@@ -489,8 +541,10 @@ class Daily(commands.Cog):
                 pass
 
             await interaction.followup.send(
-                "The Cabinet couldn't process your daily rewards. Please try again later.",
+                "The Cabinet couldn't process your daily rewards. "
+                "Please try again later.",
             )
+
             return
 
         # ====================================================
@@ -504,8 +558,7 @@ class Daily(commands.Cog):
             )
 
         except Exception as error:
-            # Weekly tracking failure must never undo
-            # an already successful daily reward claim.
+
             print(
                 f"[DAILY] Weekly tracking error: {error}"
             )
@@ -515,46 +568,78 @@ class Daily(commands.Cog):
         # ====================================================
 
         if was_new:
-            card_status = "✦ **New card added to your Bag!**"
+
+            card_status = (
+                "✦ **New card added to your Bag!**"
+            )
+
         else:
+
             card_status = (
                 f"✦ **Duplicate!** You now have "
                 f"**{new_quantity}** copies."
             )
 
-        collection = card.get("collection_id", "Unknown")
-        rarity = card.get("stars", "★")
+        collection = card.get(
+            "collection_id",
+            "Unknown",
+        )
+
+        rarity = card.get(
+            "stars",
+            "★",
+        )
 
         reward_embed = discord.Embed(
             description=(
                 "✦ ────── ⋆⋅☆⋅⋆ ────── ✦\n\n"
+
                 "🎴 **Daily Card**\n\n"
+
                 f"{rarity}  •  `{collection}`\n"
                 f"✦ Card ID: `{card['id']}` ✦\n\n"
+
                 f"{card_status}\n\n"
+
                 "╰─ ⋆⋅☆⋅⋆ ─╯\n\n"
+
                 f"{BOOSTER_EMOTE} **Booster Ticket**\n"
                 f"✦ **{booster['name']}**\n"
                 f"-# {booster['description']}\n"
                 "-# ✧ Ticket received. It is not active yet.\n"
                 "-# ✦ Use `/activate boost` to activate it.\n"
                 "-# ✦ This daily ticket expires 24 hours after claiming `/daily`.\n\n"
+
                 "╰─ ⋆⋅☆⋅☆⋅⋆ ─╯\n\n"
+
                 f"{GLIMMER_EMOTE} **Glimmers**\n"
                 f"✦ +**{DAILY_GLIMMERS:,}** {GLIMMER_EMOTE}\n\n"
+
                 "✦ ────── ⋆⋅☆⋅⋆ ────── ✦\n"
                 "-# ✧ Return after **24 hours** for your next gift."
             ),
             color=EMBED_COLOR,
         )
 
-        reward_embed.set_image(url=card["image"])
+        reward_embed.set_image(
+            url=card["image"]
+        )
 
-        header_embed = discord.Embed(color=EMBED_COLOR)
-        header_embed.set_image(url=HEADER_URL)
+        header_embed = discord.Embed(
+            color=EMBED_COLOR
+        )
 
-        divider_embed = discord.Embed(color=EMBED_COLOR)
-        divider_embed.set_image(url=DIVIDER_URL)
+        header_embed.set_image(
+            url=HEADER_URL
+        )
+
+        divider_embed = discord.Embed(
+            color=EMBED_COLOR
+        )
+
+        divider_embed.set_image(
+            url=DIVIDER_URL
+        )
 
         await interaction.edit_original_response(
             embeds=[
@@ -570,5 +655,11 @@ class Daily(commands.Cog):
 # ============================================================
 
 async def setup(bot: commands.Bot):
-    await asyncio.to_thread(initialize_daily_database)
-    await bot.add_cog(Daily(bot))
+
+    await asyncio.to_thread(
+        initialize_daily_database
+    )
+
+    await bot.add_cog(
+        Daily(bot)
+    )
