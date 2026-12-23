@@ -4,6 +4,13 @@
 Loads uploaded cards from Turso automatically while retaining support for
 legacy cards stored in the Python data files.
 Includes persistent automatic cooldown reminders.
+
+Event cards:
+- Only eligible while their associated event is active.
+- Never eligible before the event starts or after it expires.
+- Immediately excluded when an event is manually disabled.
+- Cannot be claimed by a player who already owns that card.
+- Are only distributed through /drop.
 """
 
 import asyncio
@@ -91,6 +98,186 @@ logger = logging.getLogger(__name__)
 
 
 # ============================================================
+# EVENT ELIGIBILITY
+# ============================================================
+
+def _parse_event_datetime(value) -> datetime | None:
+    """Convert an event timestamp into an aware UTC datetime."""
+
+    if not value:
+        return None
+
+    try:
+        parsed = datetime.fromisoformat(
+            str(value).replace("Z", "+00:00")
+        )
+
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+
+        return parsed.astimezone(timezone.utc)
+
+    except (TypeError, ValueError):
+        return None
+
+
+def get_active_event_collections() -> dict[str, float]:
+    """
+    Return currently eligible EVENT collections and their configured rates.
+
+    An event must:
+    - Have active status.
+    - Be approved.
+    - Not be manually disabled.
+    - Have reached its start time.
+    - Not have passed its end time.
+    - Have a positive collection drop rate.
+    """
+
+    now = datetime.now(timezone.utc)
+
+    query = """
+        SELECT
+            e.start_at,
+            e.duration_seconds,
+            ec.collection_id,
+            COALESCE(ecr.drop_rate, 0) AS drop_rate,
+            c.vault
+        FROM events AS e
+        JOIN event_collections AS ec
+            ON ec.event_id = e.event_id
+        JOIN collections AS c
+            ON c.collection_id = ec.collection_id
+        LEFT JOIN event_collection_rates AS ecr
+            ON ecr.event_id = ec.event_id
+            AND ecr.collection_id = ec.collection_id
+        WHERE e.status = 'active'
+          AND e.approved = 1
+          AND e.manual_disabled = 0
+          AND c.vault = 'EVENT'
+    """
+
+    with get_connection() as connection:
+        rows = connection.execute(query).fetchall()
+
+    active_collections = {}
+
+    for row in rows:
+        start_at = _parse_event_datetime(row["start_at"])
+
+        if start_at is None:
+            continue
+
+        try:
+            duration = int(row["duration_seconds"])
+            rate = float(row["drop_rate"])
+        except (TypeError, ValueError):
+            continue
+
+        if duration <= 0 or rate <= 0:
+            continue
+
+        start_timestamp = start_at.timestamp()
+        end_timestamp = start_timestamp + duration
+        now_timestamp = now.timestamp()
+
+        if now_timestamp < start_timestamp:
+            continue
+
+        if now_timestamp >= end_timestamp:
+            continue
+
+        collection_id = str(row["collection_id"])
+
+        active_collections[collection_id] = (
+            active_collections.get(collection_id, 0.0) + rate
+        )
+
+    return active_collections
+
+
+def is_event_card_eligible(card_id: int) -> bool:
+    """Check whether an event card currently belongs to an active event."""
+
+    with get_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT collection_id, vault
+            FROM cards
+            WHERE card_id = ?
+            """,
+            (card_id,),
+        ).fetchone()
+
+    if row is None or row["vault"] != "EVENT":
+        return False
+
+    active_collections = get_active_event_collections()
+
+    return (
+        str(row["collection_id"]) in active_collections
+        and active_collections[str(row["collection_id"])] > 0
+    )
+
+
+def _load_active_event_cards(
+    active_collections: dict[str, float],
+) -> list[dict]:
+    """Load cards from collections belonging to active events only."""
+
+    if not active_collections:
+        return []
+
+    collection_ids = list(active_collections)
+    placeholders = ", ".join("?" for _ in collection_ids)
+
+    query = f"""
+        SELECT
+            c.card_id,
+            c.collection_id,
+            c.rarity,
+            c.vault,
+            c.image_url,
+            co.name AS collection_name,
+            co.series AS series
+        FROM cards AS c
+        JOIN collections AS co
+            ON co.collection_id = c.collection_id
+        WHERE c.collection_id IN ({placeholders})
+          AND c.vault = 'EVENT'
+          AND c.rarity IN (?, ?, ?, ?)
+    """
+
+    parameters = tuple(collection_ids) + tuple(DROP_RATES.keys())
+
+    with get_connection() as connection:
+        rows = connection.execute(
+            query,
+            parameters,
+        ).fetchall()
+
+    cards = []
+
+    for row in rows:
+        if not row["image_url"]:
+            continue
+
+        cards.append({
+            "id": int(row["card_id"]),
+            "stars": row["rarity"],
+            "image": row["image_url"],
+            "collection_id": str(row["collection_id"]),
+            "vault": "EVENT",
+            "name": f"Card {row['card_id']}",
+            "collection_name": row["collection_name"] or "Unknown Collection",
+            "series": row["series"] or "Event",
+            "source": "event",
+        })
+
+    return cards
+
+
+# ============================================================
 # CARD SELECTION
 # ============================================================
 
@@ -147,7 +334,7 @@ def _normalise_legacy_card(card: dict) -> dict | None:
 
 
 def _load_database_cards(selected_vaults: list[str]) -> list[dict]:
-    """Load eligible uploaded cards and collection metadata from Turso."""
+    """Load eligible uploaded regular cards and collection metadata."""
 
     vaults = [
         vault
@@ -216,25 +403,23 @@ def _load_database_cards(selected_vaults: list[str]) -> list[dict]:
             or VAULT_SERIES.get(vault, "Unknown Series")
         )
 
-        cards.append(
-            {
-                "id": card_id,
-                "stars": rarity,
-                "image": image_url,
-                "collection_id": collection_id,
-                "vault": vault,
-                "name": f"Card {card_id}",
-                "collection_name": collection_name,
-                "series": series,
-                "source": "database",
-            }
-        )
+        cards.append({
+            "id": card_id,
+            "stars": rarity,
+            "image": image_url,
+            "collection_id": collection_id,
+            "vault": vault,
+            "name": f"Card {card_id}",
+            "collection_name": collection_name,
+            "series": series,
+            "source": "database",
+        })
 
     return cards
 
 
 def load_drop_pool(selected_vaults: list[str]) -> list[dict]:
-    """Combine legacy and Turso cards, limited to the drop owner's vaults."""
+    """Combine legacy and Turso regular cards."""
 
     selected = set(selected_vaults) & VALID_VAULTS
 
@@ -285,65 +470,148 @@ def choose_drop_cards(
     count: int = DROP_CARD_COUNT,
     excluded_card_ids: set[int] | None = None,
 ) -> list[dict]:
-    """Choose weighted-rarity cards without duplicates or excluded IDs."""
+    """
+    Choose regular and event cards.
 
-    available_cards = load_drop_pool(selected_vaults)
+    Regular rarity weights remain unchanged.
+
+    Event collection rates are used as percentages per card position.
+    The combined event chance is capped at 5%.
+    """
+
+    regular_cards = load_drop_pool(selected_vaults)
 
     if excluded_card_ids:
-        available_cards = [
-            card
-            for card in available_cards
+        regular_cards = [
+            card for card in regular_cards
             if int(card["id"]) not in excluded_card_ids
         ]
 
-    if len(available_cards) < count:
-        raise RuntimeError(
-            "There are not enough eligible cards in the selected Vaults "
-            f"to make a {count}-card drop."
-        )
+    active_event_collections = get_active_event_collections()
+
+    event_cards = _load_active_event_cards(
+        active_event_collections
+    )
+
+    if excluded_card_ids:
+        event_cards = [
+            card for card in event_cards
+            if int(card["id"]) not in excluded_card_ids
+        ]
 
     selected_cards = []
+    used_ids = set()
 
     for _ in range(count):
 
-        cards_by_rarity = {
-            rarity: [
-                card
-                for card in available_cards
-                if card["stars"] == rarity
-            ]
-            for rarity in DROP_RATES
-        }
-
-        available_rarities = [
-            rarity
-            for rarity, cards in cards_by_rarity.items()
-            if cards
+        available_events = [
+            card for card in event_cards
+            if card["id"] not in used_ids
         ]
 
-        if not available_rarities:
-            break
+        available_regular = [
+            card for card in regular_cards
+            if card["id"] not in used_ids
+        ]
 
-        selected_rarity = random.choices(
-            available_rarities,
-            weights=[
-                DROP_RATES[rarity]
-                for rarity in available_rarities
-            ],
-            k=1,
-        )[0]
+        event_collection_rates = {}
 
-        selected_card = random.choice(
-            cards_by_rarity[selected_rarity]
+        for card in available_events:
+            collection_id = card["collection_id"]
+
+            if collection_id not in event_collection_rates:
+                event_collection_rates[collection_id] = (
+                    active_event_collections.get(collection_id, 0.0)
+                )
+
+        event_collection_rates = {
+            collection_id: rate
+            for collection_id, rate in event_collection_rates.items()
+            if rate > 0
+        }
+
+        total_event_rate = min(
+            sum(event_collection_rates.values()),
+            5.0,
         )
+
+        choose_event = (
+            bool(available_events)
+            and total_event_rate > 0
+            and random.random() * 100 < total_event_rate
+        )
+
+        selected_card = None
+
+        if choose_event:
+
+            eligible_collections = [
+                collection_id
+                for collection_id in event_collection_rates
+                if any(
+                    card["collection_id"] == collection_id
+                    for card in available_events
+                )
+            ]
+
+            if eligible_collections:
+
+                selected_collection = random.choices(
+                    eligible_collections,
+                    weights=[
+                        event_collection_rates[collection_id]
+                        for collection_id in eligible_collections
+                    ],
+                    k=1,
+                )[0]
+
+                collection_cards = [
+                    card for card in available_events
+                    if card["collection_id"] == selected_collection
+                ]
+
+                selected_card = random.choice(collection_cards)
+
+        if selected_card is None:
+
+            if not available_regular:
+                raise RuntimeError(
+                    "There are not enough eligible cards to create this drop."
+                )
+
+            cards_by_rarity = {
+                rarity: [
+                    card for card in available_regular
+                    if card["stars"] == rarity
+                ]
+                for rarity in DROP_RATES
+            }
+
+            available_rarities = [
+                rarity for rarity, cards in cards_by_rarity.items()
+                if cards
+            ]
+
+            if not available_rarities:
+                raise RuntimeError(
+                    "The regular drop pool has no eligible cards."
+                )
+
+            selected_rarity = random.choices(
+                available_rarities,
+                weights=[
+                    DROP_RATES[rarity]
+                    for rarity in available_rarities
+                ],
+                k=1,
+            )[0]
+
+            selected_card = random.choice(
+                cards_by_rarity[selected_rarity]
+            )
 
         selected_cards.append(selected_card)
-        available_cards.remove(selected_card)
-
-    if len(selected_cards) != count:
-        raise RuntimeError(
-            "The drop pool could not supply three unique cards."
-        )
+        used_ids.add(selected_card["id"])
 
     return selected_cards
 
@@ -612,7 +880,7 @@ def get_bag_quantity(
             ),
         ).fetchone()
 
-    return row["quantity"] if row else 0
+    return int(row["quantity"]) if row else 0
 
 
 def get_owned_card_ids(user_id: int) -> set[int]:
@@ -774,7 +1042,29 @@ def add_to_bag(
     card_id: int,
     copies: int = 1,
 ) -> tuple[int, bool]:
-    """Add one or more copies of a card to the player's Bag."""
+    """Add copies of a card, protecting event-card ownership."""
+
+    # Check event eligibility before opening the Bag write connection.
+    # Event cards can only be received while their event is active.
+    with get_connection() as connection:
+        card_row = connection.execute(
+            """
+            SELECT vault
+            FROM cards
+            WHERE card_id = ?
+            """,
+            (card_id,),
+        ).fetchone()
+
+    if card_row and card_row["vault"] == "EVENT":
+
+        if not is_event_card_eligible(card_id):
+            raise RuntimeError(
+                "This event is no longer active. The card cannot be claimed."
+            )
+
+        # Event cards are unique per player.
+        copies = 1
 
     with get_connection() as connection:
 
@@ -790,6 +1080,12 @@ def add_to_bag(
                 card_id,
             ),
         ).fetchone()
+
+        if card_row and card_row["vault"] == "EVENT":
+            if row is not None and int(row["quantity"]) > 0:
+                raise RuntimeError(
+                    "You already own this event card."
+                )
 
         if row is None:
 
@@ -936,13 +1232,7 @@ def process_claim_rewards(
         total_reward,
     )
 
-    # --------------------------------------------------------
-    # WEEKLY CHALLENGE TRACKING
-    # --------------------------------------------------------
-
     try:
-        # Every successful card claim counts as one point.
-        # The correct task ID is "drops".
         record_weekly_progress(
             user_id,
             "drops",
@@ -950,7 +1240,6 @@ def process_claim_rewards(
         )
 
     except Exception:
-        # Weekly tracking must not cancel a successful card claim.
         logger.exception(
             "Could not record weekly drop progress for user %s.",
             user_id,
@@ -1067,7 +1356,49 @@ class CardButton(discord.ui.Button):
 
             card_vault = get_card_vault(self.card)
 
-            if card_vault not in selected_vaults:
+            # Event cards are global event rewards.
+            # They do not require the player to select an EVENT Vault.
+            if card_vault == "EVENT":
+
+                eligible = await asyncio.to_thread(
+                    is_event_card_eligible,
+                    int(self.card["id"]),
+                )
+
+                if not eligible:
+                    await interaction.followup.send(
+                        embed=discord.Embed(
+                            description=(
+                                "✦ This event has ended or is not active. "
+                                "This card can no longer be claimed."
+                            ),
+                            color=CABINET_COLOR,
+                        ),
+                        ephemeral=True,
+                    )
+                    return
+
+                owned_quantity = await asyncio.to_thread(
+                    get_bag_quantity,
+                    user_id,
+                    int(self.card["id"]),
+                )
+
+                if owned_quantity > 0:
+                    await interaction.followup.send(
+                        embed=discord.Embed(
+                            description=(
+                                "✦ You already own this event card! "
+                                "Event cards cannot be claimed twice."
+                            ),
+                            color=CABINET_COLOR,
+                        ),
+                        ephemeral=True,
+                    )
+                    return
+
+            elif card_vault not in selected_vaults:
+
                 await interaction.followup.send(
                     embed=discord.Embed(
                         description=(
@@ -1266,7 +1597,6 @@ class CardDropView(discord.ui.View):
                 for item in self.children
             )
 
-        # Save cooldown and reminder together.
         try:
             await asyncio.to_thread(
                 set_drop_cooldown,
@@ -1351,14 +1681,27 @@ class CardDropView(discord.ui.View):
                 is_owner and self.dreamstep_triggered
             )
 
-            quantity, was_new, total_reward = await asyncio.to_thread(
-                process_claim_rewards,
-                claimant.id,
-                card["id"],
-                rarity_reward,
-                is_owner,
-                owner_gets_dreamstep,
-            )
+            try:
+
+                quantity, was_new, total_reward = await asyncio.to_thread(
+                    process_claim_rewards,
+                    claimant.id,
+                    card["id"],
+                    rarity_reward,
+                    is_owner,
+                    owner_gets_dreamstep,
+                )
+
+            except RuntimeError as error:
+
+                result_lines.append(
+                    f"**{position_emote}**\n"
+                    f"{claimant.mention}\n"
+                    f"-# ✦ Card ID: `{card['id']}`\n"
+                    f"✦ Claim unsuccessful: {error}"
+                )
+
+                continue
 
             if owner_gets_dreamstep:
 
@@ -1489,7 +1832,6 @@ class Drop(commands.Cog):
                 channel_id = reminder["channel_id"]
                 available_at = reminder["available_at"]
 
-                # Ignore stale reminders if a newer cooldown exists.
                 current_remaining = await asyncio.to_thread(
                     get_drop_cooldown,
                     user_id,
