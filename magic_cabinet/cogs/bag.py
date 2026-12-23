@@ -1,788 +1,541 @@
-"""Magic Cabinet Bag."""
 
-import asyncio
-import math
-from datetime import datetime, timezone
+"""Turso database connections for Magic Cabinet."""
 
-import discord
-from discord import app_commands
-from discord.ext import commands
+import os
+from contextlib import contextmanager
 
-from magic_cabinet.database import get_connection
-from magic_cabinet.data.epic import CARDS as EPIC_CARDS
-from magic_cabinet.data.limited import CARDS as LIMITED_CARDS
-from magic_cabinet.data.normal import CARDS as NORMAL_CARDS
-from magic_cabinet.data.rare import CARDS as RARE_CARDS
+import turso_serverless
 
 
-EMBED_COLOR = discord.Color.from_str("#4E0017")
-CARDS_PER_PAGE = 12
+def _connect():
+    database_url = os.getenv("TURSO_DATABASE_URL")
+    auth_token = os.getenv("TURSO_AUTH_TOKEN")
 
-HEADER_URL = (
-    "https://raw.githubusercontent.com/shibu246800/Yeosang-s-magic-cabinet-/refs/heads/main/magic_cabinet/cogs/profile/file_00000000caa48211872d4e797972c0e0.png"
-)
-DIVIDER_URL = (
-    "https://raw.githubusercontent.com/shibu246800/Yeosang-s-magic-cabinet-/refs/heads/main/magic_cabinet/cogs/profile/Untitled4_20261219174501.png"
-)
-
-GLIMMER_EMOTE = "<:glimmer:1554842064464773172>"
-STARBOX_COST = 1000
-STARBOX_COPIES = 4
-
-ALL_CARDS = (
-    NORMAL_CARDS
-    + RARE_CARDS
-    + EPIC_CARDS
-    + LIMITED_CARDS
-)
-
-RARITY_ORDER = {
-    "★": 1,
-    "★★": 2,
-    "★★★": 3,
-    "★★★★": 4,
-}
-
-FILTERS = {
-    "all": "All Duplicates",
-    "normal": "Normal",
-    "rare": "Rare",
-    "epic": "Epic",
-    "limited": "Limited",
-    "duplicates": "3+ Duplicates",
-}
-
-
-def get_card_vault(collection_id: str) -> str:
-    """Return the vault code for a collection."""
-    collection_id = collection_id.upper()
-
-    for vault in ("BB", "GG", "BG"):
-        if collection_id.startswith(vault):
-            return vault
-
-    return collection_id.split("_", 1)[0]
-
-
-def get_all_card_data() -> dict[int, dict]:
-    """Return card data indexed by Card ID."""
-    return {
-        int(card["id"]): {
-            **card,
-            "id": int(card["id"]),
-            "vault": get_card_vault(card["collection_id"]),
-        }
-        for card in ALL_CARDS
-    }
-
-
-def build_header_embed() -> discord.Embed:
-    """Build the Bag header embed."""
-    embed = discord.Embed(color=EMBED_COLOR)
-    embed.set_image(url=HEADER_URL)
-    return embed
-
-
-def build_divider_embed() -> discord.Embed:
-    """Build the Bag divider embed."""
-    embed = discord.Embed(color=EMBED_COLOR)
-    embed.set_image(url=DIVIDER_URL)
-    return embed
-
-
-def get_bag_cards(
-    user_id: int,
-    filter_name: str = "all",
-) -> list[dict]:
-    """
-    Return duplicate cards only.
-
-    The first copy stays in the collection.
-    Only copies after the first appear in the Bag.
-    """
-    with get_connection() as connection:
-        rows = connection.execute(
-            """
-            SELECT card_id, quantity
-            FROM bag
-            WHERE user_id = ?
-              AND quantity > 1
-            """,
-            (user_id,),
-        ).fetchall()
-
-    quantities = {
-        int(row["card_id"]): int(row["quantity"])
-        for row in rows
-    }
-
-    card_data = get_all_card_data()
-    cards = []
-
-    for card_id, quantity in quantities.items():
-        card = card_data.get(card_id)
-
-        if card is None:
-            continue
-
-        duplicates = quantity - 1
-        stars = card["stars"]
-
-        if filter_name == "normal" and stars != "★":
-            continue
-        if filter_name == "rare" and stars != "★★":
-            continue
-        if filter_name == "epic" and stars != "★★★":
-            continue
-        if filter_name == "limited" and stars != "★★★★":
-            continue
-        if filter_name == "duplicates" and duplicates < 3:
-            continue
-
-        cards.append(
-            {
-                **card,
-                "quantity": quantity,
-                "duplicates": duplicates,
-            }
+    if not database_url or not auth_token:
+        raise RuntimeError(
+            "TURSO_DATABASE_URL and TURSO_AUTH_TOKEN must be configured."
         )
 
-    cards.sort(
-        key=lambda card: (
-            RARITY_ORDER.get(card["stars"], 99),
-            card["id"],
-        )
+    return turso_serverless.connect(
+        database_url,
+        auth_token=auth_token,
     )
 
-    return cards
 
+class DatabaseRow:
+    """Supports both row['column'] and row[0] access."""
 
-def search_bag_cards(
-    user_id: int,
-    query: str,
-) -> list[dict]:
-    """Search duplicate cards by Card ID or Collection ID."""
-    query = query.strip().upper()
-    cards = get_bag_cards(user_id)
-
-    if not query:
-        return cards
-
-    if query.isdigit():
-        card_id = int(query)
-        return [
-            card for card in cards
-            if card["id"] == card_id
+    def __init__(self, values, description):
+        self._values = tuple(values)
+        self._columns = [
+            column[0] for column in (description or [])
         ]
 
-    return [
-        card for card in cards
-        if card["collection_id"].upper() == query
-    ]
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            return self._values[self._columns.index(key)]
+        return self._values[key]
 
+    def __iter__(self):
+        return iter(self._values)
 
-def process_starbox_exchange(
-    user_id: int,
-    card_id: int,
-) -> str:
-    """
-    Exchange an active Starbox for four copies of a card.
+    def __len__(self):
+        return len(self._values)
 
-    Returns:
-        success
-        invalid_card
-        no_starbox
-        insufficient_glimmers
-    """
-    card_data = get_all_card_data()
+    def keys(self):
+        return self._columns
 
-    if card_id not in card_data:
-        return "invalid_card"
-
-    now = datetime.now(timezone.utc).isoformat()
-
-    with get_connection() as connection:
-        # Find an active Starbox with an unused exchange.
-        ticket = connection.execute(
-            """
-            SELECT ticket_id
-            FROM booster_tickets
-            WHERE user_id = ?
-              AND booster_id = 'starbox'
-              AND activated_at IS NOT NULL
-              AND expires_at > ?
-              AND uses_remaining > 0
-            ORDER BY activated_at ASC
-            LIMIT 1
-            """,
-            (user_id, now),
-        ).fetchone()
-
-        if ticket is None:
-            return "no_starbox"
-
-        # Check and deduct the exchange fee.
-        balance_update = connection.execute(
-            """
-            UPDATE balances
-            SET glimmers = glimmers - ?
-            WHERE user_id = ?
-              AND glimmers >= ?
-            """,
-            (STARBOX_COST, user_id, STARBOX_COST),
-        )
-
-        if balance_update.rowcount != 1:
-            return "insufficient_glimmers"
-
-        # Consume the Starbox use.
-        booster_update = connection.execute(
-            """
-            UPDATE booster_tickets
-            SET uses_remaining = uses_remaining - 1
-            WHERE ticket_id = ?
-              AND user_id = ?
-              AND booster_id = 'starbox'
-              AND uses_remaining > 0
-              AND expires_at > ?
-            """,
-            (ticket["ticket_id"], user_id, now),
-        )
-
-        if booster_update.rowcount != 1:
-            raise RuntimeError("Starbox was no longer available.")
-
-        # Add four copies without overwriting existing quantities.
-        existing = connection.execute(
-            """
-            SELECT quantity
-            FROM bag
-            WHERE user_id = ?
-              AND card_id = ?
-            """,
-            (user_id, card_id),
-        ).fetchone()
-
-        if existing is None:
-            connection.execute(
-                """
-                INSERT INTO bag (user_id, card_id, quantity)
-                VALUES (?, ?, ?)
-                """,
-                (user_id, card_id, STARBOX_COPIES),
-            )
-        else:
-            connection.execute(
-                """
-                UPDATE bag
-                SET quantity = quantity + ?
-                WHERE user_id = ?
-                  AND card_id = ?
-                """,
-                (STARBOX_COPIES, user_id, card_id),
-            )
-
-    return "success"
-
-
-class StarboxExchangeModal(discord.ui.Modal):
-    """Card ID entry for Starbox."""
-
-    def __init__(self, user_id: int):
-        super().__init__(title="Starbox Exchange")
-
-        self.user_id = user_id
-
-        self.card_id_input = discord.ui.TextInput(
-            label="Card ID",
-            placeholder="Enter the Card ID you want",
-            required=True,
-            max_length=10,
-        )
-
-        self.add_item(self.card_id_input)
-
-    async def on_submit(
-        self,
-        interaction: discord.Interaction,
-    ) -> None:
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message(
-                "✦ This Starbox belongs to another player.",
-                ephemeral=True,
-            )
-            return
-
-        value = self.card_id_input.value.strip()
-
-        if not value.isdigit():
-            await interaction.response.send_message(
-                "✦ Please enter a valid numerical Card ID.",
-                ephemeral=True,
-            )
-            return
-
-        card_id = int(value)
-
-        await interaction.response.defer(ephemeral=True, thinking=True)
-
+    def get(self, key, default=None):
         try:
-            result = await asyncio.to_thread(
-                process_starbox_exchange,
-                self.user_id,
-                card_id,
-            )
-
-        except Exception as error:
-            print(f"[STARBOX EXCHANGE] Turso error: {error}")
-
-            await interaction.followup.send(
-                "✦ The Cabinet couldn't complete your exchange. "
-                "Please try again.",
-                ephemeral=True,
-            )
-            return
-
-        if result == "invalid_card":
-            message = "✦ That Card ID does not exist."
-
-        elif result == "no_starbox":
-            message = (
-                "✦ You don't have an active Starbox with an "
-                "unused exchange."
-            )
-
-        elif result == "insufficient_glimmers":
-            message = (
-                f"✦ You need **{STARBOX_COST:,}** "
-                f"{GLIMMER_EMOTE} to use Starbox."
-            )
-
-        else:
-            card = get_all_card_data()[card_id]
-
-            message = (
-                "✦ **Starbox Exchange Successful!**\n\n"
-                f"**Card:** `{card_id}`\n"
-                f"**Collection:** `{card['collection_id']}`\n"
-                f"**Copies received:** **{STARBOX_COPIES}**\n"
-                f"**Cost:** **{STARBOX_COST:,}** {GLIMMER_EMOTE}\n\n"
-                "Your new copies have been added to your Bag."
-            )
-
-        await interaction.followup.send(
-            embed=discord.Embed(
-                description=message,
-                color=EMBED_COLOR,
-            ),
-            ephemeral=True,
-        )
+            return self[key]
+        except (KeyError, ValueError, IndexError):
+            return default
 
 
-class BagView(discord.ui.View):
-    """Interactive Bag controls."""
-
-    def __init__(
-        self,
-        user_id: int,
-        cards: list[dict],
-    ):
-        super().__init__(timeout=180)
-
-        self.user_id = user_id
-        self.cards = cards
-        self.page = 0
-        self.message = None
-        self.filter_name = "all"
-
-        self.update_buttons()
+class DatabaseCursor:
+    def __init__(self, cursor):
+        self._cursor = cursor
 
     @property
-    def total_pages(self) -> int:
-        return max(1, math.ceil(len(self.cards) / CARDS_PER_PAGE))
+    def description(self):
+        return self._cursor.description
 
-    def update_buttons(self) -> None:
-        """Update pagination button states."""
-        self.previous_button.disabled = self.page <= 0
-        self.next_button.disabled = self.page >= self.total_pages - 1
+    @property
+    def rowcount(self):
+        return self._cursor.rowcount
 
-    def get_page_cards(self) -> list[dict]:
-        """Return cards for the current page."""
-        start = self.page * CARDS_PER_PAGE
-        return self.cards[start:start + CARDS_PER_PAGE]
+    @property
+    def lastrowid(self):
+        return getattr(self._cursor, "lastrowid", None)
 
-    def build_content_embed(
-        self,
-        user: discord.User | discord.Member,
-    ) -> discord.Embed:
-        """Build the Bag contents embed."""
-        lines = [
-            f"**{user.mention}'s BAG**",
-            "",
+    def _convert(self, row):
+        if row is None:
+            return None
+
+        if isinstance(row, dict):
+            return DatabaseRow(
+                [row.get(column[0]) for column in self.description],
+                self.description,
+            )
+
+        return DatabaseRow(row, self.description)
+
+    def fetchone(self):
+        return self._convert(self._cursor.fetchone())
+
+    def fetchall(self):
+        return [
+            self._convert(row)
+            for row in self._cursor.fetchall()
         ]
 
-        page_cards = self.get_page_cards()
-        current_rarity = None
-
-        if not page_cards:
-            lines.append("✦ Your Bag is empty.")
-            lines.append("")
-            lines.append("Only duplicate copies appear here.")
+    def fetchmany(self, size=None):
+        if size is None:
+            rows = self._cursor.fetchmany()
         else:
-            for card in page_cards:
-                rarity = card["stars"]
+            rows = self._cursor.fetchmany(size)
 
-                if rarity != current_rarity:
-                    if current_rarity is not None:
-                        lines.append("")
+        return [self._convert(row) for row in rows]
 
-                    lines.append(f"**{rarity}**")
-                    current_rarity = rarity
 
-                lines.append(
-                    f"`[{card['id']}]` "
-                    f"[View]({card['image']}) "
-                    f"{card['vault']} × "
-                    f"**{card['duplicates']}**"
+class DatabaseConnection:
+    def __init__(self, connection):
+        self._connection = connection
+
+    def execute(self, sql, parameters=()):
+        return DatabaseCursor(
+            self._connection.execute(sql, parameters)
+        )
+
+    def executemany(self, sql, parameters):
+        return DatabaseCursor(
+            self._connection.executemany(sql, parameters)
+        )
+
+    def cursor(self):
+        return DatabaseCursor(self._connection.cursor())
+
+    def commit(self):
+        self._connection.commit()
+
+    def rollback(self):
+        self._connection.rollback()
+
+    def close(self):
+        self._connection.close()
+
+
+@contextmanager
+def get_connection():
+    """Open a Turso connection and safely commit or roll back."""
+
+    raw_connection = _connect()
+    connection = DatabaseConnection(raw_connection)
+
+    try:
+        yield connection
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def initialize_database():
+    """Create all Magic Cabinet tables without deleting existing data."""
+
+    statements = [
+
+        # EXISTING TABLES
+
+        """
+        CREATE TABLE IF NOT EXISTS drop_channels (
+            guild_id INTEGER PRIMARY KEY,
+            channel1_id INTEGER NOT NULL,
+            channel2_id INTEGER,
+            channel3_id INTEGER,
+            channel4_id INTEGER,
+            channel5_id INTEGER
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS players (
+            user_id INTEGER PRIMARY KEY,
+            created_at TEXT NOT NULL,
+            vault TEXT
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS player_vaults (
+            user_id INTEGER NOT NULL,
+            vault TEXT NOT NULL,
+            PRIMARY KEY (user_id, vault)
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS balances (
+            user_id INTEGER PRIMARY KEY,
+            glimmers INTEGER NOT NULL DEFAULT 0
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS bag (
+            user_id INTEGER NOT NULL,
+            card_id INTEGER NOT NULL,
+            quantity INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (user_id, card_id)
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS daily_data (
+            user_id INTEGER PRIMARY KEY,
+            last_claim_at TEXT
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS booster_tickets (
+            ticket_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            booster_id TEXT NOT NULL,
+            received_at TEXT NOT NULL,
+            activated_at TEXT,
+            expires_at TEXT,
+            uses_remaining INTEGER,
+            source TEXT NOT NULL DEFAULT 'daily'
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS player_badges (
+            user_id INTEGER NOT NULL,
+            badge_id TEXT NOT NULL,
+            badge_name TEXT NOT NULL,
+            badge_emote TEXT,
+            PRIMARY KEY (user_id, badge_id)
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS player_achievements (
+            user_id INTEGER NOT NULL,
+            achievement_id TEXT NOT NULL,
+            achievement_name TEXT NOT NULL,
+            global_rank INTEGER NOT NULL,
+            PRIMARY KEY (user_id, achievement_id)
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS player_card_inventory (
+            user_id INTEGER NOT NULL,
+            card_id INTEGER NOT NULL,
+            quantity INTEGER NOT NULL DEFAULT 1 CHECK (quantity >= 1),
+            PRIMARY KEY (user_id, card_id)
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS weekly_challenges (
+            user_id INTEGER PRIMARY KEY,
+            week_started TEXT NOT NULL,
+            task_data TEXT NOT NULL,
+            guaranteed_claimed INTEGER NOT NULL DEFAULT 0,
+            reward_claimed INTEGER NOT NULL DEFAULT 0
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS weekly_progress (
+            user_id INTEGER NOT NULL,
+            task_id TEXT NOT NULL,
+            progress INTEGER NOT NULL DEFAULT 0,
+            completed INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (user_id, task_id)
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS weekly_notifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            task_id TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            sent INTEGER NOT NULL DEFAULT 0
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS weekly_delivery (
+            user_id INTEGER PRIMARY KEY,
+            guild_id INTEGER NOT NULL,
+            channel_id INTEGER NOT NULL
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS weekly_pending_rewards (
+            reward_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            reward_type TEXT NOT NULL,
+            amount INTEGER NOT NULL DEFAULT 0,
+            task_id TEXT,
+            claimed INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS earn_data (
+            user_id INTEGER PRIMARY KEY,
+            last_claim_at TEXT,
+            last_earn_at TEXT,
+            daily_earnings INTEGER NOT NULL DEFAULT 100,
+            reset_date TEXT
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS blind_boxes (
+            user_id INTEGER PRIMARY KEY,
+            quantity INTEGER NOT NULL DEFAULT 0
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS collection_rewards (
+            user_id INTEGER NOT NULL,
+            collection_id TEXT NOT NULL,
+            claimed INTEGER NOT NULL DEFAULT 0,
+            claimed_at TEXT,
+            PRIMARY KEY (user_id, collection_id)
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS player_legendary (
+            user_id INTEGER NOT NULL,
+            collection_id TEXT NOT NULL,
+            legendary_id TEXT NOT NULL,
+            claimed_at TEXT,
+            PRIMARY KEY (user_id, collection_id)
+        )
+        """,
+
+        """
+        CREATE TABLE IF NOT EXISTS booster_activation_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            ticket_id INTEGER,
+            activated_at TEXT
+        )
+        """,
+
+        # COLLECTIONS
+
+        """
+        CREATE TABLE IF NOT EXISTS collections (
+            collection_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            vault TEXT NOT NULL
+                CHECK (vault IN ('BB', 'GG', 'BG', 'EVENT')),
+            series TEXT NOT NULL,
+            cover_url TEXT NOT NULL,
+            event_details TEXT,
+            created_at TEXT NOT NULL
+        )
+        """,
+
+        # REGULAR CARDS
+
+        """
+        CREATE TABLE IF NOT EXISTS cards (
+            card_id INTEGER PRIMARY KEY,
+            collection_id TEXT NOT NULL,
+            rarity TEXT NOT NULL
+                CHECK (rarity IN ('★', '★★', '★★★', '★★★★')),
+            vault TEXT NOT NULL
+                CHECK (vault IN ('BB', 'GG', 'BG', 'EVENT')),
+            image_url TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """,
+
+        # EVENT SYSTEM
+
+        """
+        CREATE TABLE IF NOT EXISTS events (
+            event_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+
+            status TEXT NOT NULL DEFAULT 'draft'
+                CHECK (
+                    status IN (
+                        'draft',
+                        'approved',
+                        'scheduled',
+                        'active',
+                        'expired',
+                        'disabled'
+                    )
+                ),
+
+            activation_mode TEXT NOT NULL DEFAULT 'scheduled'
+                CHECK (
+                    activation_mode IN ('scheduled', 'manual')
+                ),
+
+            start_at TEXT,
+            duration_seconds INTEGER,
+
+            approved INTEGER NOT NULL DEFAULT 0
+                CHECK (approved IN (0, 1)),
+
+            manual_disabled INTEGER NOT NULL DEFAULT 0
+                CHECK (manual_disabled IN (0, 1)),
+
+            manually_activated INTEGER NOT NULL DEFAULT 0
+                CHECK (manually_activated IN (0, 1)),
+
+            approved_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """,
+
+        # EVENT COLLECTION ASSOCIATIONS
+
+        """
+        CREATE TABLE IF NOT EXISTS event_collections (
+            event_id TEXT NOT NULL,
+            collection_id TEXT NOT NULL,
+
+            PRIMARY KEY (event_id, collection_id)
+        )
+        """,
+
+        # INDIVIDUAL COLLECTION EVENT RATES
+
+        """
+        CREATE TABLE IF NOT EXISTS event_collection_rates (
+            event_id TEXT NOT NULL,
+            collection_id TEXT NOT NULL,
+
+            drop_rate REAL NOT NULL DEFAULT 0
+                CHECK (drop_rate >= 0 AND drop_rate <= 5),
+
+            PRIMARY KEY (event_id, collection_id)
+        )
+        """,
+    ]
+
+    with get_connection() as connection:
+
+        for statement in statements:
+            connection.execute(statement)
+
+        # CARD INDEXES
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_cards_collection
+            ON cards(collection_id)
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_cards_vault_rarity
+            ON cards(vault, rarity)
+        """)
+
+        # EVENT INDEXES
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_events_status
+            ON events(status)
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_events_schedule
+            ON events(start_at)
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_event_collections_collection
+            ON event_collections(collection_id)
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_event_rates_collection
+            ON event_collection_rates(collection_id)
+        """)
+
+        # BOOSTER MIGRATION
+
+        booster_columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(booster_tickets)"
+            ).fetchall()
+        }
+
+        if "uses_remaining" not in booster_columns:
+            connection.execute("""
+                ALTER TABLE booster_tickets
+                ADD COLUMN uses_remaining INTEGER
+            """)
+
+        if "source" not in booster_columns:
+            connection.execute("""
+                ALTER TABLE booster_tickets
+                ADD COLUMN source TEXT NOT NULL DEFAULT 'daily'
+            """)
+
+        # EARN DATA MIGRATION
+
+        earn_columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(earn_data)"
+            ).fetchall()
+        }
+
+        earn_migrations = {
+            "last_claim_at": "TEXT",
+            "last_earn_at": "TEXT",
+            "daily_earnings": "INTEGER NOT NULL DEFAULT 100",
+            "reset_date": "TEXT",
+        }
+
+        for column, definition in earn_migrations.items():
+
+            if column not in earn_columns:
+                connection.execute(
+                    f"""
+                    ALTER TABLE earn_data
+                    ADD COLUMN {column} {definition}
+                    """
                 )
 
-        lines.extend(
-            [
-                "",
-                f"-# Page {self.page + 1}/{self.total_pages}",
-            ]
+                print(
+                    f"[TURSO] Added earn_data column: {column}"
+                )
+
+        connection.execute(
+            """
+            UPDATE earn_data
+            SET last_earn_at = last_claim_at
+            WHERE last_earn_at IS NULL
+              AND last_claim_at IS NOT NULL
+            """
         )
 
-        return discord.Embed(
-            description="\n".join(lines),
-            color=EMBED_COLOR,
-        )
-
-    def get_embeds(
-        self,
-        user: discord.User | discord.Member,
-    ) -> list[discord.Embed]:
-        return [
-            build_header_embed(),
-            self.build_content_embed(user),
-            build_divider_embed(),
-        ]
-
-    async def interaction_check(
-        self,
-        interaction: discord.Interaction,
-    ) -> bool:
-        """Prevent other users from controlling this Bag."""
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message(
-                "✦ This Bag belongs to another player.",
-                ephemeral=True,
-            )
-            return False
-
-        return True
-
-    @discord.ui.button(
-        label="《",
-        style=discord.ButtonStyle.secondary,
-        row=0,
-    )
-    async def previous_button(
-        self,
-        interaction: discord.Interaction,
-        button: discord.ui.Button,
-    ) -> None:
-        if self.page > 0:
-            self.page -= 1
-
-        self.update_buttons()
-
-        await interaction.response.edit_message(
-            embeds=self.get_embeds(interaction.user),
-            view=self,
-        )
-
-    @discord.ui.button(
-        label="》",
-        style=discord.ButtonStyle.secondary,
-        row=0,
-    )
-    async def next_button(
-        self,
-        interaction: discord.Interaction,
-        button: discord.ui.Button,
-    ) -> None:
-        if self.page < self.total_pages - 1:
-            self.page += 1
-
-        self.update_buttons()
-
-        await interaction.response.edit_message(
-            embeds=self.get_embeds(interaction.user),
-            view=self,
-        )
-
-    @discord.ui.button(
-        label="Sort",
-        style=discord.ButtonStyle.secondary,
-        row=0,
-    )
-    async def sort_button(
-        self,
-        interaction: discord.Interaction,
-        button: discord.ui.Button,
-    ) -> None:
-        await interaction.response.send_message(
-            embed=discord.Embed(
-                description="✦ Choose how you want to sort your Bag.",
-                color=EMBED_COLOR,
-            ),
-            view=SortView(self, self.user_id),
-            ephemeral=True,
-        )
-
-    @discord.ui.button(
-        label="Search",
-        style=discord.ButtonStyle.secondary,
-        row=0,
-    )
-    async def search_button(
-        self,
-        interaction: discord.Interaction,
-        button: discord.ui.Button,
-    ) -> None:
-        await interaction.response.send_modal(
-            BagSearchModal(self, self.user_id)
-        )
-
-
-class SortSelect(discord.ui.Select):
-    """Bag sorting selector."""
-
-    def __init__(
-        self,
-        parent_view: BagView,
-        user_id: int,
-    ):
-        self.parent_view = parent_view
-        self.user_id = user_id
-
-        options = [
-            discord.SelectOption(
-                label="All Duplicates",
-                value="all",
-                description="Show all duplicate cards.",
-            ),
-            discord.SelectOption(
-                label="Normal",
-                value="normal",
-                description="Show Normal duplicates.",
-            ),
-            discord.SelectOption(
-                label="Rare",
-                value="rare",
-                description="Show Rare duplicates.",
-            ),
-            discord.SelectOption(
-                label="Epic",
-                value="epic",
-                description="Show Epic duplicates.",
-            ),
-            discord.SelectOption(
-                label="Limited",
-                value="limited",
-                description="Show Limited duplicates.",
-            ),
-            discord.SelectOption(
-                label="3+ Duplicates",
-                value="duplicates",
-                description="Show cards with at least 3 extra copies.",
-            ),
-        ]
-
-        super().__init__(
-            placeholder="Choose a Bag filter",
-            min_values=1,
-            max_values=1,
-            options=options,
-        )
-
-    async def callback(
-        self,
-        interaction: discord.Interaction,
-    ) -> None:
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message(
-                "✦ This Bag belongs to another player.",
-                ephemeral=True,
-            )
-            return
-
-        await interaction.response.defer()
-
-        selected = self.values[0]
-        view = self.parent_view
-
-        cards = await asyncio.to_thread(
-            get_bag_cards,
-            self.user_id,
-            selected,
-        )
-
-        view.filter_name = selected
-        view.cards = cards
-        view.page = 0
-        view.update_buttons()
-
-        if view.message is not None:
-            await view.message.edit(
-                embeds=view.get_embeds(interaction.user),
-                view=view,
-            )
-
-        await interaction.edit_original_response(
-            content="✦ Bag filter applied.",
-            embed=None,
-            view=None,
-        )
-
-
-class SortView(discord.ui.View):
-    """Temporary Bag sorting menu."""
-
-    def __init__(
-        self,
-        parent_view: BagView,
-        user_id: int,
-    ):
-        super().__init__(timeout=60)
-        self.add_item(SortSelect(parent_view, user_id))
-
-
-class BagSearchModal(discord.ui.Modal):
-    """Bag search modal."""
-
-    def __init__(
-        self,
-        parent_view: BagView,
-        user_id: int,
-    ):
-        super().__init__(title="Search Bag")
-
-        self.parent_view = parent_view
-        self.user_id = user_id
-
-        self.search = discord.ui.TextInput(
-            label="Card ID or Collection ID",
-            placeholder="Enter a Card ID or Collection ID",
-            required=True,
-            max_length=50,
-        )
-
-        self.add_item(self.search)
-
-    async def on_submit(
-        self,
-        interaction: discord.Interaction,
-    ) -> None:
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message(
-                "✦ This Bag belongs to another player.",
-                ephemeral=True,
-            )
-            return
-
-        await interaction.response.defer(ephemeral=True)
-
-        view = self.parent_view
-
-        cards = await asyncio.to_thread(
-            search_bag_cards,
-            self.user_id,
-            self.search.value,
-        )
-
-        view.cards = cards
-        view.page = 0
-        view.filter_name = "search"
-        view.update_buttons()
-
-        if view.message is not None:
-            await view.message.edit(
-                embeds=view.get_embeds(interaction.user),
-                view=view,
-            )
-
-        await interaction.followup.send(
-            "✦ Bag search applied.",
-            ephemeral=True,
-        )
-
-
-class Bag(commands.Cog):
-    """Magic Cabinet Bag command."""
-
-    def __init__(self, bot: commands.Bot):
-        self.bot = bot
-
-    @app_commands.command(
-        name="bag",
-        description="View your duplicate card inventory.",
-    )
-    async def bag(
-        self,
-        interaction: discord.Interaction,
-    ) -> None:
-        await interaction.response.defer(thinking=True)
-
-        try:
-            user_id = interaction.user.id
-
-            cards = await asyncio.to_thread(
-                get_bag_cards,
-                user_id,
-            )
-
-            view = BagView(
-                user_id=user_id,
-                cards=cards,
-            )
-
-            await interaction.followup.send(
-                embeds=view.get_embeds(interaction.user),
-                view=view,
-            )
-
-            view.message = await interaction.original_response()
-
-        except Exception as error:
-            print(f"[BAG] Error: {error}")
-
-            await interaction.followup.send(
-                "✦ The Cabinet could not load your Bag. Please try again.",
-                ephemeral=True,
-            )
-
-
-class Starbox(commands.GroupCog, name="starbox"):
-    """Starbox exchange command."""
-
-    def __init__(self, bot: commands.Bot):
-        self.bot = bot
-
-    @app_commands.command(
-        name="exchange",
-        description="Exchange an active Starbox for four card copies.",
-    )
-    async def exchange(
-        self,
-        interaction: discord.Interaction,
-    ) -> None:
-        await interaction.response.send_modal(
-            StarboxExchangeModal(interaction.user.id)
-        )
-
-
-async def setup(bot: commands.Bot) -> None:
-    await bot.add_cog(Bag(bot))
-    await bot.add_cog(Starbox(bot))
+    print("[TURSO] Database tables initialized.")
+    print("[TURSO] Collection storage initialized.")
+    print("[TURSO] Card storage initialized.")
+    print("[TURSO] Earn database migration checked.")
+    print("[TURSO] Event storage initialized.")
