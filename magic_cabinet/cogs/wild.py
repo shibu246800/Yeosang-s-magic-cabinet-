@@ -2,6 +2,7 @@
 """Claim Legendary collection rewards."""
 
 import asyncio
+import logging
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -10,7 +11,10 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from magic_cabinet.database import get_connection, initialize_database
+from magic_cabinet.database import (
+    get_connection,
+    initialize_database,
+)
 
 from magic_cabinet.data.normal import CARDS as NORMAL_CARDS
 from magic_cabinet.data.rare import CARDS as RARE_CARDS
@@ -21,6 +25,8 @@ from magic_cabinet.data.limited import CARDS as LIMITED_CARDS
 EMBED_COLOR = discord.Color.from_str("#4E0017")
 GLIMMER_EMOTE = "<:glimmer:1554842064464773172>"
 GLIMMER_REWARD = 100_000
+
+VALID_VAULTS = {"BB", "GG", "BG", "EVENT"}
 
 COLLECTIONS_FILE = (
     Path(__file__).resolve().parents[1]
@@ -35,6 +41,15 @@ BASE_CARDS = (
     + LIMITED_CARDS
 )
 
+BASE_RARITIES = (
+    "★",
+    "★★",
+    "★★★",
+    "★★★★",
+)
+
+logger = logging.getLogger(__name__)
+
 
 # --------------------------------------------------
 # DATABASE INITIALIZATION
@@ -43,7 +58,9 @@ BASE_CARDS = (
 def initialize_wild_database():
     initialize_database()
 
-    # Legendary cards are now managed through /legendary upload.
+    # Legendary cards are managed by /legendary upload.
+    # This table is retained as a safety check for installations
+    # where the uploader has not initialized it yet.
 
     with get_connection() as connection:
         connection.execute("""
@@ -66,107 +83,258 @@ def initialize_wild_database():
 # COLLECTION DATA
 # --------------------------------------------------
 
-def load_collections():
-    if not COLLECTIONS_FILE.exists():
-        return []
-
-    with COLLECTIONS_FILE.open("r", encoding="utf-8") as file:
-        data = json.load(file)
-
-    if isinstance(data, dict):
-        data = data.get("collections", [])
-
-    return data if isinstance(data, list) else []
-
-
 def get_collection_id(collection):
     return str(
         collection.get(
             "id",
             collection.get("collection_id", "")
         )
-    )
+    ).strip().upper()
 
 
-# --------------------------------------------------
-# WILD CLAIM PROCESSING
-# --------------------------------------------------
+def load_collections():
+    if not COLLECTIONS_FILE.exists():
+        return []
 
-def process_wild_claim(user_id: int, collection_id: str):
-    """Perform all Wild command database work in a worker thread."""
+    try:
+        with COLLECTIONS_FILE.open(
+            "r",
+            encoding="utf-8",
+        ) as file:
+            data = json.load(file)
+
+        if isinstance(data, dict):
+            data = data.get("collections", [])
+
+        return data if isinstance(data, list) else []
+
+    except (OSError, json.JSONDecodeError):
+        logger.exception(
+            "Could not load collections.json."
+        )
+        return []
+
+
+def get_collection_record(collection_id: str):
+    """
+    Find collection metadata.
+
+    First checks the existing collections.json file.
+    Then checks the Turso collections table so newly uploaded
+    collections can also be used.
+    """
+
+    collection_id = collection_id.strip().upper()
 
     collections = load_collections()
 
     collection = next(
         (
             item for item in collections
-            if get_collection_id(item).upper() == collection_id
+            if get_collection_id(item) == collection_id
         ),
         None,
     )
 
+    if collection is not None:
+        return collection
+
+    with get_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT
+                collection_id,
+                name,
+                vault,
+                series
+            FROM collections
+            WHERE UPPER(collection_id) = ?
+            LIMIT 1
+            """,
+            (collection_id,),
+        ).fetchone()
+
+    if row is None:
+        return None
+
+    return {
+        "id": str(row["collection_id"]),
+        "collection_id": str(row["collection_id"]),
+        "name": row["name"] or collection_id,
+        "vault": row["vault"],
+        "series": row["series"],
+    }
+
+
+# --------------------------------------------------
+# BASE CARD LOADING
+# --------------------------------------------------
+
+def get_collection_base_card_ids(collection_id: str) -> set[str]:
+    """
+    Get all unique base-card IDs belonging to a collection.
+
+    Newly uploaded cards are read from Turso's cards table.
+    Legacy Python cards remain supported.
+    """
+
+    collection_id = collection_id.strip().upper()
+
+    card_ids = set()
+
+    # ----------------------------------------------
+    # Newly uploaded Turso cards
+    # ----------------------------------------------
+
+    with get_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT card_id
+            FROM cards
+            WHERE UPPER(collection_id) = ?
+              AND rarity IN (?, ?, ?, ?)
+            """,
+            (
+                collection_id,
+                *BASE_RARITIES,
+            ),
+        ).fetchall()
+
+    for row in rows:
+        card_ids.add(
+            str(row["card_id"])
+        )
+
+    # ----------------------------------------------
+    # Legacy Python cards
+    # ----------------------------------------------
+
+    for card in BASE_CARDS:
+
+        card_collection_id = str(
+            card.get("collection_id", "")
+        ).strip().upper()
+
+        if card_collection_id != collection_id:
+            continue
+
+        card_id = card.get("id")
+
+        if card_id is not None:
+            card_ids.add(
+                str(card_id)
+            )
+
+    return card_ids
+
+
+# --------------------------------------------------
+# WILD CLAIM PROCESSING
+# --------------------------------------------------
+
+def process_wild_claim(
+    user_id: int,
+    collection_id: str,
+):
+    """Perform all Wild command database work in a worker thread."""
+
+    collection_id = collection_id.strip().upper()
+
+    collection = get_collection_record(
+        collection_id
+    )
+
     if collection is None:
-        return {"status": "collection_missing"}
+        return {
+            "status": "collection_missing",
+        }
 
-    vault = str(collection.get("vault", "")).upper()
+    vault = str(
+        collection.get("vault", "")
+    ).upper()
 
-    # Find the six regular cards belonging to this collection.
+    if vault not in VALID_VAULTS:
+        return {
+            "status": "collection_missing",
+        }
 
-    collection_cards = [
-        card for card in BASE_CARDS
-        if str(card.get("collection_id", "")).upper()
-        == collection_id
-    ]
-
-    # Check whether this Legendary has been uploaded.
+    # ----------------------------------------------
+    # Find newly uploaded Legendary
+    # ----------------------------------------------
 
     with get_connection() as connection:
 
         legendary_row = connection.execute(
             """
-            SELECT card_id, collection_id, rarity, vault, image_url
+            SELECT
+                card_id,
+                collection_id,
+                rarity,
+                vault,
+                image_url
             FROM legendary_cards
             WHERE UPPER(collection_id) = ?
+            LIMIT 1
             """,
             (collection_id,),
         ).fetchone()
 
         if legendary_row is None:
-            return {"status": "legendary_missing"}
+            return {
+                "status": "legendary_missing",
+            }
 
-        selected = connection.execute(
-            """
-            SELECT vault
-            FROM player_vaults
-            WHERE user_id = ? AND vault = ?
-            """,
-            (user_id, vault),
-        ).fetchone()
+        # EVENT is not a player-selectable Vault.
+        # BB, GG and BG retain the existing selection requirement.
 
-        if selected is None:
-            return {"status": "vault_missing"}
+        if vault in {"BB", "GG", "BG"}:
+
+            selected = connection.execute(
+                """
+                SELECT vault
+                FROM player_vaults
+                WHERE user_id = ?
+                  AND vault = ?
+                """,
+                (
+                    user_id,
+                    vault,
+                ),
+            ).fetchone()
+
+            if selected is None:
+                return {
+                    "status": "vault_missing",
+                }
 
         rows = connection.execute(
             """
             SELECT card_id
             FROM bag
-            WHERE user_id = ? AND quantity > 0
+            WHERE user_id = ?
+              AND quantity > 0
             """,
             (user_id,),
         ).fetchall()
 
-    # Check six-card completion.
+    # ----------------------------------------------
+    # Check six unique base cards
+    # ----------------------------------------------
+
+    collection_card_ids = get_collection_base_card_ids(
+        collection_id
+    )
 
     owned_ids = {
         str(row["card_id"])
         for row in rows
     }
 
-    count = len({
-        str(card["id"])
-        for card in collection_cards
-        if str(card.get("id")) in owned_ids
-    })
+    completed_ids = (
+        collection_card_ids & owned_ids
+    )
+
+    count = len(completed_ids)
 
     if count < 6:
         return {
@@ -175,77 +343,157 @@ def process_wild_claim(user_id: int, collection_id: str):
             "collection": collection,
         }
 
-    # Prepare Legendary information from the database.
+    # ----------------------------------------------
+    # Prepare Legendary information
+    # ----------------------------------------------
 
     legendary = {
-        "id": legendary_row["card_id"],
-        "collection_id": legendary_row["collection_id"],
+        "id": str(legendary_row["card_id"]),
+        "collection_id": str(
+            legendary_row["collection_id"]
+        ),
         "rarity": legendary_row["rarity"],
         "vault": legendary_row["vault"],
         "image": legendary_row["image_url"],
     }
 
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(
+        timezone.utc
+    ).isoformat()
 
-    # Claim reward atomically.
+    # ----------------------------------------------
+    # Atomic reward claim
+    # ----------------------------------------------
 
     with get_connection() as connection:
 
-        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(
+            "BEGIN IMMEDIATE"
+        )
 
         previous_claim = connection.execute(
             """
             SELECT claimed
             FROM collection_rewards
-            WHERE user_id = ? AND collection_id = ?
-            """,
-            (user_id, collection_id),
-        ).fetchone()
-
-        if previous_claim and int(previous_claim["claimed"]) == 1:
-            connection.rollback()
-            return {"status": "already_claimed"}
-
-        # Ensure player balance exists.
-
-        connection.execute(
-            """
-            INSERT INTO balances (user_id, glimmers)
-            VALUES (?, 0)
-            ON CONFLICT(user_id) DO NOTHING
-            """,
-            (user_id,),
-        )
-
-        # Save the player's Legendary ownership.
-
-        connection.execute(
-            """
-            INSERT INTO player_legendary
-                (user_id, collection_id, legendary_id, claimed_at)
-            VALUES (?, ?, ?, ?)
+            WHERE user_id = ?
+              AND collection_id = ?
             """,
             (
                 user_id,
                 collection_id,
-                legendary["id"],
-                now,
             ),
+        ).fetchone()
+
+        if (
+            previous_claim
+            and int(previous_claim["claimed"]) == 1
+        ):
+            connection.rollback()
+
+            return {
+                "status": "already_claimed",
+            }
+
+        # Recheck the six-card requirement before granting.
+        # This protects the claim from changes between checks.
+
+        current_rows = connection.execute(
+            """
+            SELECT card_id
+            FROM bag
+            WHERE user_id = ?
+              AND quantity > 0
+            """,
+            (user_id,),
+        ).fetchall()
+
+        current_owned_ids = {
+            str(row["card_id"])
+            for row in current_rows
+        }
+
+        current_count = len(
+            collection_card_ids & current_owned_ids
         )
 
-        # Mark collection reward as claimed.
+        if current_count < 6:
+            connection.rollback()
+
+            return {
+                "status": "incomplete",
+                "count": current_count,
+                "collection": collection,
+            }
+
+        # Ensure balance exists.
 
         connection.execute(
             """
-            INSERT INTO collection_rewards
-                (user_id, collection_id, claimed, claimed_at)
+            INSERT INTO balances (
+                user_id,
+                glimmers
+            )
+            VALUES (?, 0)
+            ON CONFLICT(user_id)
+            DO NOTHING
+            """,
+            (user_id,),
+        )
+
+        # Save Legendary ownership.
+        # The collection is unique per player in this table.
+
+        try:
+
+            connection.execute(
+                """
+                INSERT INTO player_legendary (
+                    user_id,
+                    collection_id,
+                    legendary_id,
+                    claimed_at
+                )
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    user_id,
+                    collection_id,
+                    legendary["id"],
+                    now,
+                ),
+            )
+
+        except Exception:
+            connection.rollback()
+
+            logger.exception(
+                "Could not save Legendary ownership for user %s.",
+                user_id,
+            )
+
+            raise
+
+        # Mark the collection reward as claimed.
+
+        connection.execute(
+            """
+            INSERT INTO collection_rewards (
+                user_id,
+                collection_id,
+                claimed,
+                claimed_at
+            )
             VALUES (?, ?, 1, ?)
             ON CONFLICT(user_id, collection_id)
             DO UPDATE SET
                 claimed = 1,
                 claimed_at = excluded.claimed_at
             """,
-            (user_id, collection_id, now),
+            (
+                user_id,
+                collection_id,
+                now,
+            ),
         )
 
         # Award Glimmers.
@@ -256,7 +504,10 @@ def process_wild_claim(user_id: int, collection_id: str):
             SET glimmers = glimmers + ?
             WHERE user_id = ?
             """,
-            (GLIMMER_REWARD, user_id),
+            (
+                GLIMMER_REWARD,
+                user_id,
+            ),
         )
 
         balance_row = connection.execute(
@@ -268,7 +519,9 @@ def process_wild_claim(user_id: int, collection_id: str):
             (user_id,),
         ).fetchone()
 
-        balance = int(balance_row["glimmers"])
+        balance = int(
+            balance_row["glimmers"]
+        )
 
         connection.commit()
 
@@ -311,6 +564,7 @@ class Wild(commands.Cog):
         )
 
         try:
+
             result = await asyncio.to_thread(
                 process_wild_claim,
                 user_id,
@@ -322,6 +576,7 @@ class Wild(commands.Cog):
             # COLLECTION NOT FOUND
 
             if status == "collection_missing":
+
                 await interaction.edit_original_response(
                     embed=discord.Embed(
                         description=(
@@ -335,6 +590,7 @@ class Wild(commands.Cog):
             # LEGENDARY NOT UPLOADED
 
             if status == "legendary_missing":
+
                 await interaction.edit_original_response(
                     embed=discord.Embed(
                         description=(
@@ -351,6 +607,7 @@ class Wild(commands.Cog):
             # VAULT NOT SELECTED
 
             if status == "vault_missing":
+
                 await interaction.edit_original_response(
                     embed=discord.Embed(
                         description=(
@@ -383,6 +640,7 @@ class Wild(commands.Cog):
             # ALREADY CLAIMED
 
             if status == "already_claimed":
+
                 await interaction.edit_original_response(
                     embed=discord.Embed(
                         description=(
@@ -425,11 +683,12 @@ class Wild(commands.Cog):
                 embed=embed
             )
 
-        except Exception as error:
+        except Exception:
 
-            print(
-                f"[WILD ERROR] User {user_id}, "
-                f"collection {collection_id}: {error!r}"
+            logger.exception(
+                "[WILD ERROR] User %s, collection %s",
+                user_id,
+                collection_id,
             )
 
             await interaction.edit_original_response(
@@ -446,6 +705,7 @@ class Wild(commands.Cog):
 # --------------------------------------------------
 
 async def setup(bot: commands.Bot):
+
     await asyncio.to_thread(
         initialize_wild_database
     )
