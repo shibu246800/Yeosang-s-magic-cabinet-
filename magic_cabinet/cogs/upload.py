@@ -17,8 +17,10 @@ from magic_cabinet.database import get_connection
 
 OWNER_ID = 986907099617452032
 BUCKET_NAME = "magic-cabinet-cards"
-
 EMBED_COLOR = discord.Color.from_str("#4E0017")
+
+MAX_IMAGE_SIZE = 8 * 1024 * 1024
+LEGENDARY_PAGE_SIZE = 6
 
 RARITY_CHOICES = [
     app_commands.Choice(name="Normal ★", value="★"),
@@ -54,8 +56,6 @@ MIME_TYPES = {
     "WEBP": ("webp", "image/webp"),
     "GIF": ("gif", "image/gif"),
 }
-
-MAX_IMAGE_SIZE = 8 * 1024 * 1024
 
 
 # --------------------------------------------------
@@ -145,7 +145,6 @@ async def upload_to_supabase(data, object_path, content_type):
 
             if response.status not in (200, 201):
                 error = await response.text()
-
                 raise RuntimeError(
                     f"Supabase upload failed "
                     f"({response.status}): {error}"
@@ -163,7 +162,6 @@ async def upload_to_supabase(data, object_path, content_type):
 
             if response.status != 200:
                 error = await response.text()
-
                 raise RuntimeError(
                     f"Upload verification failed "
                     f"({response.status}): {error}"
@@ -193,9 +191,7 @@ async def delete_from_supabase(object_path):
         "Content-Type": "application/json",
     }
 
-    payload = {
-        "prefixes": [object_path]
-    }
+    payload = {"prefixes": [object_path]}
 
     timeout = aiohttp.ClientTimeout(total=60)
 
@@ -209,7 +205,6 @@ async def delete_from_supabase(object_path):
 
             if response.status not in (200, 204):
                 error = await response.text()
-
                 raise RuntimeError(
                     f"Supabase deletion failed "
                     f"({response.status}): {error}"
@@ -252,13 +247,332 @@ def ensure_legendary_table():
         """)
 
 
+def get_legendary_archive():
+    """
+    Get every registered collection and its Legendary status.
+
+    Collections without a Legendary are included.
+    """
+
+    ensure_legendary_table()
+
+    with get_connection() as conn:
+
+        rows = conn.execute(
+            """
+            SELECT
+                c.collection_id,
+                c.vault,
+                lc.card_id,
+                lc.image_url,
+                lc.rarity,
+                lc.created_at
+            FROM collections c
+            LEFT JOIN legendary_cards lc
+                ON UPPER(lc.collection_id)
+                = UPPER(c.collection_id)
+            ORDER BY
+                CASE UPPER(c.vault)
+                    WHEN 'BB' THEN 1
+                    WHEN 'GG' THEN 2
+                    WHEN 'BG' THEN 3
+                    WHEN 'EVENT' THEN 4
+                    ELSE 5
+                END,
+                c.collection_id COLLATE NOCASE
+            """
+        ).fetchall()
+
+    return rows
+
+
+# --------------------------------------------------
+# LEGENDARY ARCHIVE VIEW
+# --------------------------------------------------
+
+class LegendaryArchiveView(discord.ui.View):
+
+    def __init__(self, rows):
+        super().__init__(timeout=300)
+
+        self.rows = rows
+        self.page = 0
+        self.pages = []
+        self.total_uploaded = 0
+        self.total_missing = 0
+        self.total_collections = len(rows)
+
+        self.build_pages()
+
+    def build_pages(self):
+
+        vaults = ["BB", "GG", "BG", "EVENT"]
+
+        uploaded = {vault: [] for vault in vaults}
+        missing = {vault: [] for vault in vaults}
+
+        for row in self.rows:
+
+            vault = row["vault"]
+
+            if vault not in vaults:
+                continue
+
+            if row["card_id"]:
+                uploaded[vault].append(row)
+            else:
+                missing[vault].append(row)
+
+        self.total_uploaded = sum(
+            len(uploaded[vault]) for vault in vaults
+        )
+
+        self.total_missing = sum(
+            len(missing[vault]) for vault in vaults
+        )
+
+        # Build entries with vault headings.
+
+        entries = []
+
+        for vault in vaults:
+
+            if uploaded[vault]:
+
+                entries.append({
+                    "type": "heading",
+                    "text": f"✦ {vault} — UPLOADED"
+                })
+
+                for row in uploaded[vault]:
+
+                    entries.append({
+                        "type": "uploaded",
+                        "collection": row["collection_id"],
+                        "card_id": row["card_id"],
+                        "image_url": row["image_url"],
+                        "vault": vault,
+                    })
+
+            if missing[vault]:
+
+                entries.append({
+                    "type": "heading",
+                    "text": f"✦ {vault} — MISSING"
+                })
+
+                for row in missing[vault]:
+
+                    entries.append({
+                        "type": "missing",
+                        "collection": row["collection_id"],
+                        "vault": vault,
+                    })
+
+            if not uploaded[vault] and not missing[vault]:
+
+                entries.append({
+                    "type": "empty",
+                    "text": f"✦ {vault} — No registered collections."
+                })
+
+        if not entries:
+            entries = [{
+                "type": "empty",
+                "text": "No registered collections found."
+            }]
+
+        # Paginate entries.
+
+        self.pages = [
+            entries[index:index + LEGENDARY_PAGE_SIZE]
+            for index in range(
+                0,
+                len(entries),
+                LEGENDARY_PAGE_SIZE
+            )
+        ]
+
+        if self.page >= len(self.pages):
+            self.page = max(0, len(self.pages) - 1)
+
+        self.update_buttons()
+
+    def update_buttons(self):
+
+        self.previous_button.disabled = self.page <= 0
+
+        self.next_button.disabled = (
+            self.page >= len(self.pages) - 1
+        )
+
+    def create_embed(self):
+
+        embed = discord.Embed(
+            title="✦ LEGENDARY ARCHIVE",
+            description=(
+                "Your Legendary collection registry.\n"
+                "A complete overview of uploaded and missing cards.\n\n"
+                f"**Uploaded:** `{self.total_uploaded}`\n"
+                f"**Missing:** `{self.total_missing}`\n"
+                f"**Registered Collections:** "
+                f"`{self.total_collections}`"
+            ),
+            color=EMBED_COLOR
+        )
+
+        current_entries = self.pages[self.page]
+
+        for entry in current_entries:
+
+            if entry["type"] == "heading":
+
+                embed.add_field(
+                    name=entry["text"],
+                    value="\u200b",
+                    inline=False
+                )
+
+            elif entry["type"] == "uploaded":
+
+                value = (
+                    f"**Collection:** `{entry['collection']}`\n"
+                    f"**Card ID:** `{entry['card_id']}`\n"
+                    f"**Status:** ✅ Uploaded"
+                )
+
+                if entry["image_url"]:
+                    value += (
+                        f"\n[View Artwork]({entry['image_url']})"
+                    )
+
+                embed.add_field(
+                    name="✦ Legendary Card",
+                    value=value,
+                    inline=False
+                )
+
+            elif entry["type"] == "missing":
+
+                embed.add_field(
+                    name="❌ Missing Legendary",
+                    value=(
+                        f"**Collection:** `{entry['collection']}`\n"
+                        f"**Vault:** `{entry['vault']}`\n"
+                        "**Status:** Not uploaded"
+                    ),
+                    inline=False
+                )
+
+            elif entry["type"] == "empty":
+
+                embed.add_field(
+                    name="",
+                    value=entry["text"],
+                    inline=False
+                )
+
+        embed.set_footer(
+            text=(
+                f"Page {self.page + 1}/{len(self.pages)} "
+                "• Yeosang's Magic Cabinet"
+            )
+        )
+
+        return embed
+
+    async def interaction_check(self, interaction):
+
+        if interaction.user.id != OWNER_ID:
+
+            await interaction.response.send_message(
+                "Only the bot owner can use the Legendary archive.",
+                ephemeral=True
+            )
+
+            return False
+
+        return True
+
+    @discord.ui.button(
+        label="Previous",
+        emoji="◀️",
+        style=discord.ButtonStyle.secondary
+    )
+    async def previous_button(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button
+    ):
+
+        if self.page > 0:
+            self.page -= 1
+
+        self.update_buttons()
+
+        await interaction.response.edit_message(
+            embed=self.create_embed(),
+            view=self
+        )
+
+    @discord.ui.button(
+        label="Next",
+        emoji="▶️",
+        style=discord.ButtonStyle.secondary
+    )
+    async def next_button(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button
+    ):
+
+        if self.page < len(self.pages) - 1:
+            self.page += 1
+
+        self.update_buttons()
+
+        await interaction.response.edit_message(
+            embed=self.create_embed(),
+            view=self
+        )
+
+    @discord.ui.button(
+        label="Refresh",
+        emoji="🔄",
+        style=discord.ButtonStyle.success
+    )
+    async def refresh_button(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button
+    ):
+
+        try:
+            # Fetch fresh database records.
+
+            self.rows = get_legendary_archive()
+
+            self.page = 0
+            self.build_pages()
+
+            await interaction.response.edit_message(
+                embed=self.create_embed(),
+                view=self
+            )
+
+        except Exception as error:
+
+            await interaction.response.send_message(
+                f"Archive refresh failed: {error}",
+                ephemeral=True
+            )
+
+
 # --------------------------------------------------
 # UPLOAD COG
 # --------------------------------------------------
 
 class Upload(commands.Cog):
-
-    # Correct discord.py 2.7.1 application command group.
 
     legendary = app_commands.Group(
         name="legendary",
@@ -272,6 +586,7 @@ class Upload(commands.Cog):
         return interaction.user.id == OWNER_ID
 
     async def check_image(self, interaction, attachment):
+
         if attachment.size > MAX_IMAGE_SIZE:
             await interaction.followup.send(
                 f"{attachment.filename} is larger than 8 MB."
@@ -309,27 +624,21 @@ class Upload(commands.Cog):
     @app_commands.describe(
         collection_id="The collection ID shared by all six cards",
         vault="The vault containing this collection",
-
         card_pic_1="Card 1 artwork",
         card_id_1="Card 1 numeric ID",
         rarity_1="Card 1 rarity",
-
         card_pic_2="Card 2 artwork",
         card_id_2="Card 2 numeric ID",
         rarity_2="Card 2 rarity",
-
         card_pic_3="Card 3 artwork",
         card_id_3="Card 3 numeric ID",
         rarity_3="Card 3 rarity",
-
         card_pic_4="Card 4 artwork",
         card_id_4="Card 4 numeric ID",
         rarity_4="Card 4 rarity",
-
         card_pic_5="Card 5 artwork",
         card_id_5="Card 5 numeric ID",
         rarity_5="Card 5 rarity",
-
         card_pic_6="Card 6 artwork",
         card_id_6="Card 6 numeric ID",
         rarity_6="Card 6 rarity",
@@ -370,7 +679,8 @@ class Upload(commands.Cog):
 
         if not self.is_owner(interaction):
             await interaction.response.send_message(
-                "Only the bot owner can upload cards."
+                "Only the bot owner can upload cards.",
+                ephemeral=True
             )
             return
 
@@ -904,8 +1214,6 @@ class Upload(commands.Cog):
         new_card_id = new_card_id.strip().upper()
         new_collection_id = new_collection_id.strip().upper()
 
-        # VALIDATE NEW ID
-
         if (
             not new_card_id.startswith("LD_")
             or not new_card_id[3:].isdigit()
@@ -922,8 +1230,6 @@ class Upload(commands.Cog):
             )
             return
 
-        # VALIDATE ARTWORK
-
         checked = await self.check_image(
             interaction,
             card_png
@@ -934,8 +1240,6 @@ class Upload(commands.Cog):
 
         data, image_info = checked
         extension, content_type = image_info
-
-        # LOOK UP CURRENT CARD AND TARGET COLLECTION
 
         try:
             ensure_legendary_table()
@@ -1013,8 +1317,6 @@ class Upload(commands.Cog):
             )
             return
 
-        # UPLOAD NEW ARTWORK UNDER A UNIQUE PATH
-
         timestamp = datetime.now(
             timezone.utc
         ).strftime("%Y%m%d%H%M%S%f")
@@ -1037,14 +1339,10 @@ class Upload(commands.Cog):
             )
             return
 
-        # UPDATE DATABASE AND OWNERSHIP REFERENCES
-
         try:
             with get_connection() as conn:
 
                 conn.execute("BEGIN IMMEDIATE")
-
-                # Recheck the original row.
 
                 current_check = conn.execute(
                     """
@@ -1064,8 +1362,6 @@ class Upload(commands.Cog):
                         "The Legendary card changed or was deleted "
                         "during the edit."
                     )
-
-                # Update ownership references if collection changes.
 
                 if current_collection_id != new_collection_id:
 
@@ -1109,8 +1405,6 @@ class Upload(commands.Cog):
                         )
                     )
 
-                # Update Legendary card.
-
                 conn.execute(
                     """
                     UPDATE legendary_cards
@@ -1151,8 +1445,6 @@ class Upload(commands.Cog):
             )
             return
 
-        # DELETE OLD ARTWORK AFTER SUCCESSFUL UPDATE
-
         try:
             old_object_path = get_object_path(
                 current["image_url"]
@@ -1188,6 +1480,46 @@ class Upload(commands.Cog):
         await interaction.followup.send(embed=embed)
 
     # --------------------------------------------------
+    # /LEGENDARY LIST
+    # --------------------------------------------------
+
+    @legendary.command(
+        name="list",
+        description="View uploaded and missing Legendary cards."
+    )
+    async def list_legendary(
+        self,
+        interaction: discord.Interaction
+    ):
+
+        if not self.is_owner(interaction):
+            await interaction.response.send_message(
+                "Only the bot owner can view the Legendary archive.",
+                ephemeral=True
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+
+        try:
+            rows = get_legendary_archive()
+
+            view = LegendaryArchiveView(rows)
+
+            await interaction.followup.send(
+                embed=view.create_embed(),
+                view=view,
+                ephemeral=True
+            )
+
+        except Exception as error:
+
+            await interaction.followup.send(
+                f"Could not load Legendary archive: {error}",
+                ephemeral=True
+            )
+
+    # --------------------------------------------------
     # EDIT REGULAR CARD
     # --------------------------------------------------
 
@@ -1213,7 +1545,8 @@ class Upload(commands.Cog):
 
         if not self.is_owner(interaction):
             await interaction.response.send_message(
-                "Only the bot owner can edit cards."
+                "Only the bot owner can edit cards.",
+                ephemeral=True
             )
             return
 
@@ -1378,7 +1711,8 @@ class Upload(commands.Cog):
 
         if not self.is_owner(interaction):
             await interaction.response.send_message(
-                "Only the bot owner can delete cards."
+                "Only the bot owner can delete cards.",
+                ephemeral=True
             )
             return
 
